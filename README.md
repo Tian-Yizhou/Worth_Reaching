@@ -8,9 +8,10 @@ Worth Reaching studies this question for long-horizon tasks. Given an observatio
 
 ## Approach
 
+- **Shape the latent space by outcomes.** Train the observation encoder to predict the representations of masked future states, as in JEPA, and to predict whether a goal is reached within a budget from the task's own success test, so that latent distance follows what decides success rather than every visible detail.
 - **Learn latent trajectory completion.** Mask a segment of a trajectory and predict the latent representations of its missing states from the starting history, the terminal condition and the time span. A residual flow samples several latent futures per query offset.
 - **Pursue latent goals as options.** One executor conditioned on a latent `z` pursues any candidate for at most `k` actions. A latent goal means where pursuing it lands, so there is no decoder target and no arrival test.
-- **Choose with a budget-conditioned option value.** `Q(h, g, z, k, b)` scores each candidate and its duration against the remaining budget, with the encoded terminal goal always among the candidates. It is fitted offline on hindsight options and corrected with the executor's own attempts. The same value decides when to switch to a cached candidate or sample new ones.
+- **Choose with a budget-conditioned option value.** `Q(h, g, z, k, b)` scores each candidate and its duration against the remaining budget, with the encoded terminal goal always among the candidates. It is fitted offline on hindsight options, a demonstration prior, and corrected with the executor's own attempts through a posterior state value fitted on the planner's own choices. The same value decides when to switch to a cached candidate or sample new ones.
 - **Measure contribution to success.** Compare with direct execution, direct pursuit of the encoded goal and, where one exists, a privileged planner, from matched starts under the same budget.
 
 [Research plan](docs/latent-subgoal-research.md) · [Trajectory completion design](docs/trajectory-completion.md) · [Implementation plan](PLAN.md)
