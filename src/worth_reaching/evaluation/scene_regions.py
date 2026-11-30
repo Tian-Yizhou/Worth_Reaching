@@ -41,12 +41,15 @@ from worth_reaching.evaluation.closed_loop import (
 from worth_reaching.evaluation.scene_reachability import (
     arrived,
     matched_parts,
+    scene_success,
     snap_buttons,
 )
 from worth_reaching.models.continuous_completion import (
+    LEGACY_RECIPE,
     CompletionConfig,
     LearnedCompletion,
     fit,
+    label_outcomes,
 )
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.region import RegionConfig, RegionDecoder
@@ -127,8 +130,25 @@ def _train(train, validation, config: SceneRegionConfig, out: Path):
         np.random.default_rng([seed, 800]), completion_config.windows, **settings
     )
     heldout = validation.sample_windows(np.random.default_rng(801), 512, **settings)
+    outcomes = (
+        label_outcomes(
+            train,
+            scene_success,
+            completion_config.outcome_pairs,
+            max_budget=SCENE.action_limit,
+            rng=np.random.default_rng([seed, 804]),
+        )
+        if completion_config.representation == "predictive"
+        else None
+    )
     completion = fit(
-        windows, heldout, mean, scale, completion_config, out / "checkpoints"
+        windows,
+        heldout,
+        mean,
+        scale,
+        completion_config,
+        out / "checkpoints",
+        outcomes=outcomes,
     )
     decoder = shared.fit_decoder(
         shared.region_windows(
@@ -174,6 +194,7 @@ def _load(models_run: Path, config: SceneRegionConfig):
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"Expected a scene-regions run in {models_run}")
     saved = manifest["regions"]
+    saved = {**saved, "completion": {**LEGACY_RECIPE, **saved["completion"]}}
     for name in ("completion", "region", "latent_executor"):
         if saved[name] != json.loads(json.dumps(asdict(getattr(config, name)))):
             raise ValueError(f"The {name} recipe differs from {models_run}")

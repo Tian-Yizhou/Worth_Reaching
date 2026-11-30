@@ -12,6 +12,11 @@ GOAL_RADIUS = 0.45
 """Distance at which the native sparse predicate counts a position as the goal."""
 
 
+def reached(states: np.ndarray, goals: np.ndarray) -> np.ndarray:
+    """PointMaze's sparse success predicate on public positions."""
+    return np.linalg.norm(states[..., :2] - goals[..., :2], axis=-1) <= GOAL_RADIUS
+
+
 class Step(NamedTuple):
     observation: np.ndarray
     reward: float

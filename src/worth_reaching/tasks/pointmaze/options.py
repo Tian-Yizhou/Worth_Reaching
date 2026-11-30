@@ -76,9 +76,9 @@ from worth_reaching.tasks.pointmaze.dataset import (
 )
 from worth_reaching.tasks.pointmaze.energy import FrozenRun
 from worth_reaching.tasks.pointmaze.environment import (
-    GOAL_RADIUS,
     SEED_BASE,
     PointMaze,
+    reached,
 )
 from worth_reaching.tasks.pointmaze.experiment import rollout, track
 from worth_reaching.tasks.pointmaze.geometry import MazeGeometry
@@ -119,11 +119,6 @@ class MazeOptionConfig(OptionRunConfig):
 
 
 TRAINED_PARTS = ("executor", "value")
-
-
-def reached(states: np.ndarray, goals: np.ndarray) -> np.ndarray:
-    """PointMaze's sparse success predicate on public positions."""
-    return np.linalg.norm(states[..., :2] - goals[..., :2], axis=-1) <= GOAL_RADIUS
 
 
 def arms(config: MazeOptionConfig) -> dict[str, Arm]:

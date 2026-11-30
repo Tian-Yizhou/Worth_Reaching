@@ -1,0 +1,123 @@
+import pytest
+
+
+def _archive(np):
+    """One decisive feature x (a random walk) and an irrelevant arm a, as in Scene."""
+    from worth_reaching.data.trajectory_windows import ContinuousTrajectories
+
+    rng = np.random.default_rng(0)
+    episodes, length = 120, 60
+    rows = []
+    for _ in range(episodes):
+        x = np.cumsum(rng.choice([-1, 1], length) * 0.1) + rng.normal()
+        a = np.cumsum(rng.normal(0, 0.3, length)) + rng.normal()
+        rows.append(np.stack([x, a, np.sin(a), np.cos(a)], axis=1))
+    observations = np.concatenate(rows).astype(np.float32)
+    ends = np.arange(1, episodes + 1) * length - 1
+    return ContinuousTrajectories(
+        observations, np.zeros((len(observations), 2), np.float32), ends
+    )
+
+
+def _reached(np):
+    return lambda states, goals: np.abs(states[:, 0] - goals[:, 0]) < 0.15
+
+
+def test_outcomes_label_whether_the_success_test_held_within_the_budget():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from worth_reaching.models.continuous_completion import label_outcomes
+
+    archive = _archive(np)
+    reached = _reached(np)
+    outcomes = label_outcomes(
+        archive, reached, 400, max_budget=30, rng=np.random.default_rng(1)
+    )
+    assert 0.1 < outcomes.reached.mean() < 0.95
+    observations, ends = archive.observations, archive.ends
+    starts = [
+        int(np.flatnonzero((observations == s).all(1))[0]) for s in outcomes.states
+    ]
+    for start, goal, budget, label in zip(
+        starts, outcomes.goals, outcomes.budgets, outcomes.reached, strict=True
+    ):
+        end = ends[np.searchsorted(ends, start)]
+        window = observations[start + 1 : min(start + int(budget), end) + 1]
+        expected = bool(reached(window, np.repeat(goal[None], len(window), 0)).any())
+        assert label == expected
+
+
+def test_predictive_encoder_weighs_the_decisive_feature_more_than_reconstruction(
+    tmp_path,
+):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from worth_reaching.models.continuous_completion import (
+        LEGACY_RECIPE,
+        CompletionConfig,
+        fit,
+        label_outcomes,
+    )
+
+    archive = _archive(np)
+    mean = archive.observations.mean(0)
+    scale = archive.observations.std(0) + 1e-3
+    shape = dict(history=2, queries=4, max_horizon=40)
+    windows = archive.sample_windows(np.random.default_rng(1), 2000, **shape)
+    heldout = archive.sample_windows(np.random.default_rng(2), 32, **shape)
+    rng = np.random.default_rng(5)
+    states = archive.observations[rng.choice(len(archive.observations), 2000)]
+    others = archive.observations[rng.choice(len(archive.observations), 2000)]
+    arm, decisive = states.copy(), states.copy()
+    arm[:, 1:], decisive[:, 0] = others[:, 1:], others[:, 0]
+    ratios = {}
+    for representation in ("reconstruction", "predictive"):
+        config = CompletionConfig(
+            windows=2000,
+            batch_size=128,
+            width=64,
+            latent_size=8,
+            codec_updates=800,
+            predictor_updates=5,
+            flow_updates=5,
+            representation=representation,
+            outcome_pairs=5000,
+            **shape,
+        )
+        outcomes = (
+            label_outcomes(
+                archive,
+                _reached(np),
+                config.outcome_pairs,
+                max_budget=40,
+                rng=np.random.default_rng(3),
+            )
+            if representation == "predictive"
+            else None
+        )
+        model = fit(
+            windows,
+            heldout,
+            mean,
+            scale,
+            config,
+            tmp_path / representation,
+            outcomes=outcomes,
+        )
+        z = model.encode_observations(states)
+        swap = [
+            np.linalg.norm(z - model.encode_observations(changed), axis=1).mean()
+            for changed in (arm, decisive)
+        ]
+        ratios[representation] = swap[0] / swap[1]
+        assert np.isfinite(
+            model.validate(heldout, compare_xy=False)["latent_prediction_mse"]
+        )
+    assert ratios["predictive"] < 0.75 * ratios["reconstruction"]
+    with pytest.raises(ValueError, match="predictive encoder needs outcomes"):
+        fit(windows, heldout, mean, scale, config, tmp_path / "missing")
+    with pytest.raises(ValueError):
+        CompletionConfig(representation="pixels")
+    assert set(LEGACY_RECIPE) <= {
+        name for name in CompletionConfig.__dataclass_fields__
+    }
