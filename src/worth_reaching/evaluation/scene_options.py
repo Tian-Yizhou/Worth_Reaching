@@ -44,9 +44,9 @@ from worth_reaching.models.continuous_completion import (
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig
 from worth_reaching.models.option_value import (
     NEVER,
-    OptionValue,
     fit_option_value,
     label_options,
+    restore_option_value,
     value_range,
 )
 from worth_reaching.models.training import (
@@ -111,7 +111,13 @@ def arms(config: SceneOptionConfig) -> dict[str, shared.Arm]:
     return option_arms(config, (shared.DIRECT,))
 
 
-def _load(trained: Path, regions_sha: str, latent_size: int, config: SceneOptionConfig):
+def _load(
+    trained: Path,
+    regions_sha: str,
+    latent_size: int,
+    config: SceneOptionConfig,
+    names: tuple[str, ...] = (OFFLINE, ONLINE),
+):
     manifest = json.loads((trained / "manifest.json").read_text())
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"Expected a scene-options run in {trained}")
@@ -123,10 +129,10 @@ def _load(trained: Path, regions_sha: str, latent_size: int, config: SceneOption
         raise ValueError(f"{trained} was trained on a different scene-regions run")
     values = load_weights(trained / OPTION_WEIGHTS)
     restored = {
-        name: restore_weights(
-            OptionValue(latent_size, SCENE.action_limit, config.value), values[name]
+        name: restore_option_value(
+            latent_size, SCENE.action_limit, config.value, values[name]
         )
-        for name in (OFFLINE, ONLINE)
+        for name in names
     }
     return restored, manifest["rounds"], manifest["labels"], manifest["recipe"]
 
@@ -214,7 +220,15 @@ def run(
     repeats: int,
     workers: int = 1,
     trained: Path | None = None,
+    offline_from: Path | None = None,
 ) -> dict:
+    """Fit, correct and evaluate the values, or evaluate those of `trained`.
+
+    `offline_from` reuses the offline value of an earlier run and repeats only the
+    online correction, so two corrections can start from the same prior.
+    """
+    if trained is not None and offline_from is not None:
+        raise ValueError("Reuse either the trained values or the offline value")
     if (
         not 0 < repeats <= TRAIN_SEED_OFFSET
         or workers < 1
@@ -260,14 +274,19 @@ def run(
             config=config.value,
             rng=np.random.default_rng([model.seed, 7100]),
         )
-        offline = fit_option_value(
-            options,
-            latents,
-            limit,
-            config.value,
-            seed=model.seed,
-            out=out / "checkpoints" / "value",
-        )
+        if offline_from is None:
+            offline = fit_option_value(
+                options,
+                latents,
+                limit,
+                config.value,
+                seed=model.seed,
+                out=out / "checkpoints" / "value",
+            )
+        else:
+            offline = _load(
+                offline_from, regions_sha, model.latent_size, config, (OFFLINE,)
+            )[0][OFFLINE]
         collection = config.collection_arms(surprise)
         episodes = config.online.episodes
         train_base = SCENE.seed_base + TRAIN_SEED_OFFSET
@@ -343,6 +362,7 @@ def run(
             "regions_weights_sha256": regions_sha,
             "executor_run": str(executor_run),
             "trained_run": str(trained) if trained else None,
+            "offline_from": str(offline_from) if offline_from else None,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,

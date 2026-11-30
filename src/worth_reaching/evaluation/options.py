@@ -47,6 +47,9 @@ class OnlineConfig:
     """Value updates per round, continuing from the previous value."""
     online_share: float = 0.5
     """Share of each batch drawn from the executor's attempts."""
+    posterior: bool = False
+    """Freeze the offline V as a prior and fit a posterior V on the planner's own
+    choices, from which every backup then bootstraps (see `models.option_value`)."""
 
     def __post_init__(self) -> None:
         if (
@@ -186,6 +189,8 @@ def correct(
     value = restore_weights(
         OptionValue(latents.shape[-1], limit, config.value), weights(offline)
     )
+    if online.posterior:
+        value.split_posterior()
     gathered: list[OptionAttempts] = []
     rounds = []
     for index in range(online.rounds):
@@ -239,6 +244,7 @@ def _round(index: int, rows: list[dict], attempts: OptionAttempts) -> dict:
         else None,
         "attempts": len(attempts),
         "attempt_arrival_share": float(np.mean(attempts.first < NEVER)),
+        "attempt_by_value_share": float(np.mean(attempts.chosen)),
     }
 
 
@@ -257,6 +263,7 @@ def settings(args: argparse.Namespace) -> dict:
             explore=args.explore,
             goal_attempts=args.goal_attempts,
             updates=args.online_updates,
+            posterior=args.posterior,
         ),
         "planner": PlannerConfig(
             samples=args.samples, risk=args.risk, margin=args.margin
@@ -322,15 +329,16 @@ def attempts(
     pursued = policy.log.pursued
     if not pursued:
         return None
-    starts = np.array([step for step, _, _ in pursued])
-    commanded = np.array([duration for _, _, duration in pursued])
+    starts = np.array([entry[0] for entry in pursued])
+    commanded = np.array([entry[2] for entry in pursued])
+    by_value = np.array([entry[3] for entry in pursued], dtype=bool)
     stop = NEVER if first is None else first
     ends = np.minimum(np.append(starts[1:], len(trajectory) - 1), stop)
     keep = np.flatnonzero((starts < stop) & (ends > starts))
     if not len(keep):
         return None
     starts, ends, commanded = starts[keep], ends[keep], commanded[keep]
-    latents = np.stack([latent for _, latent, _ in pursued])[keep]
+    latents = np.stack([entry[1] for entry in pursued])[keep]
     encode = policy.completion.encode_observations
     arrived = (starts < stop) & (stop <= ends)
     return OptionAttempts(
@@ -343,6 +351,7 @@ def attempts(
         ),
         (limit - starts).astype(np.int32),
         np.where(arrived, stop - starts, NEVER).astype(np.int32),
+        by_value[keep],
     )
 
 

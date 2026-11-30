@@ -93,6 +93,13 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         help="Also pursue the terminal goal uninterrupted on every training reset",
     )
     parser.add_argument(
+        "--posterior",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Online, freeze the offline V as a prior and bootstrap from a posterior V "
+        "fitted on the planner's own choices",
+    )
+    parser.add_argument(
         "--fast-budgets",
         type=float,
         nargs="+",

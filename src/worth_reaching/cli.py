@@ -150,6 +150,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         repeats=args.eval_repeats,
         workers=args.eval_workers,
         trained=args.trained,
+        offline_from=args.offline_from,
     )
 
 
@@ -332,6 +333,12 @@ def main() -> None:
         "--trained",
         type=Path,
         help="Reuse the option values of an earlier scene-options run",
+    )
+    scene_options.add_argument(
+        "--offline-from",
+        type=Path,
+        help="Reuse the offline value of an earlier scene-options run and repeat "
+        "only the online correction",
     )
     scene_options.add_argument(
         "--data-dir", type=Path, default=Path("results/datasets/ogbench")

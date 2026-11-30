@@ -51,9 +51,9 @@ from worth_reaching.evaluation.options import (
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.option_value import (
     NEVER,
-    OptionValue,
     fit_option_value,
     label_options,
+    restore_option_value,
     value_range,
 )
 from worth_reaching.models.training import (
@@ -192,8 +192,8 @@ def _load(trained: Path, frozen: FrozenRun, limit: int, config: MazeOptionConfig
     restore_weights(executor, values["executor"])
     restored = {}
     for name in (OFFLINE, ONLINE):
-        restored[name] = restore_weights(
-            OptionValue(latent_size, limit, config.value), values[name]
+        restored[name] = restore_option_value(
+            latent_size, limit, config.value, values[name]
         )
     return executor, restored, manifest.get("rounds", [])
 
@@ -369,7 +369,15 @@ def run(
     repeats: int,
     workers: int = 1,
     trained: Path | None = None,
+    offline_from: Path | None = None,
 ) -> dict:
+    """Train, correct and evaluate, or evaluate the executor and values of `trained`.
+
+    `offline_from` reuses the executor and offline value of an earlier run and repeats
+    only the online correction, so two corrections can start from the same prior.
+    """
+    if trained is not None and offline_from is not None:
+        raise ValueError("Reuse either the trained values or the offline value")
     frozen = FrozenRun.load(run_path)
     manifest = frozen.manifest
     limit = manifest["evaluation"]["action_limit"]
@@ -396,16 +404,20 @@ def run(
     if trained is None:
         latents = model.encode_observations(train.observations)
         options = _label(model, train, limit, config)
-        executor, offline = _train(
-            frozen,
-            train,
-            latents,
-            options,
-            limit,
-            config,
-            out,
-            hashes["main_data.hdf5"],
-        )
+        if offline_from is None:
+            executor, offline = _train(
+                frozen,
+                train,
+                latents,
+                options,
+                limit,
+                config,
+                out,
+                hashes["main_data.hdf5"],
+            )
+        else:
+            executor, earlier, _ = _load(offline_from, frozen, limit, config)
+            offline = earlier[OFFLINE]
         online, rounds = _correct(
             frozen,
             manifest["task"],
@@ -464,6 +476,7 @@ def run(
             "source_run": str(frozen.directory),
             "source_weights_sha256": frozen.weights_sha256,
             "trained_run": str(trained) if trained else None,
+            "offline_from": str(offline_from) if offline_from else None,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labeled,

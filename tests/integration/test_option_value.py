@@ -107,6 +107,7 @@ def test_backup_clips_the_following_value_to_reachable_returns():
     budget = torch.tensor([20, 20, 20, 3])
     first = torch.tensor([NEVER, NEVER, 4, NEVER])
     cost = torch.full((4,), 0.01)
+    chosen = torch.zeros(4)
     mask = torch.ones(4, 2, dtype=torch.bool)
     for following, expected in (
         (50.0, [-0.05 + 0.99, -0.05 + 0.99, 0.96, -0.03]),
@@ -114,7 +115,19 @@ def test_backup_clips_the_following_value_to_reachable_returns():
     ):
         model.state = lambda *_, value=following: torch.full((2, 4), value)
         (error, _), _ = option_value_loss(
-            model, (latent, latent, latent, latent, duration, budget, first, cost, mask)
+            model,
+            (
+                latent,
+                latent,
+                latent,
+                latent,
+                duration,
+                budget,
+                first,
+                chosen,
+                cost,
+                mask,
+            ),
         )
         q = model.option(latent, latent, latent, duration, budget, cost).T
         assert torch.allclose(q - error, torch.tensor(expected)[:, None], atol=1e-5)
@@ -268,7 +281,9 @@ def test_attempts_split_an_episode_at_each_pursued_option_and_stop_at_success():
     policy = SimpleNamespace(
         completion=SimpleNamespace(encode_observations=encode),
         log=SimpleNamespace(
-            pursued=list(zip((0, 4, 9), latents, (4, 10, 11), strict=True))
+            pursued=list(
+                zip((0, 4, 9), latents, (4, 10, 11), (True, False, True), strict=True)
+            )
         ),
     )
     goal = np.full(2, 7, np.float32)
@@ -282,6 +297,110 @@ def test_attempts_split_an_episode_at_each_pursued_option_and_stop_at_success():
     np.testing.assert_array_equal(found.landings[:, 0], [40, 60])
     np.testing.assert_array_equal(found.targets[:, 0], [1, 2])
     np.testing.assert_array_equal(found.goals[:, 0], [70, 70])
+    np.testing.assert_array_equal(found.chosen, [True, False])
     unfinished = attempts(policy, trajectory, goal, None, limit=20)
     np.testing.assert_array_equal(unfinished.durations, [4, 5, 1])
     assert np.all(unfinished.first == NEVER)
+
+
+def test_posterior_value_bootstraps_every_backup_and_fits_only_value_choices(tmp_path):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from torch import nn
+
+    from worth_reaching.evaluation.options import OnlineConfig, OptionRunConfig, correct
+    from worth_reaching.models.option_value import (
+        NEVER,
+        OptionAttempts,
+        OptionValue,
+        OptionValueConfig,
+        label_options,
+        option_value_loss,
+        restore_option_value,
+    )
+    from worth_reaching.models.training import weights
+
+    config = OptionValueConfig(
+        updates=3, batch_size=32, width=8, depth=1, heads=2, options=256
+    )
+    model = OptionValue(2, 20, config).split_posterior()
+    assert not any(p.requires_grad for p in model.v.parameters())
+    for head in model.v_posterior:
+        [m for m in head.modules() if isinstance(m, nn.Linear)][-1].bias.data += 0.3
+    latent = torch.zeros(2, 2)
+    landing = torch.ones(2, 2)
+    duration, budget = torch.tensor([5, 5]), torch.tensor([20, 20])
+    first, cost = torch.tensor([NEVER, NEVER]), torch.full((2,), 0.01)
+    chosen, mask = torch.tensor([1.0, 0.0]), torch.ones(2, 2, dtype=torch.bool)
+    (error, _), (_, state_mask) = option_value_loss(
+        model,
+        (latent, latent, latent, landing, duration, budget, first, chosen, cost, mask),
+    )
+    q = model.option(latent, latent, latent, duration, budget, cost)
+    left = torch.tensor([15, 15])
+    for prior, uses in ((False, True), (True, False)):
+        following = model.state(landing, latent, left, cost, prior=prior)
+        expected = -0.05 + following.clamp(-0.15, 0.99)
+        assert torch.allclose(q - error.T, expected, atol=1e-5) == uses
+    # Only the planner's value choices fit the posterior V.
+    assert state_mask.tolist() == [[True, True], [False, False]]
+
+    archive = _line_archive(np)
+    options = label_options(
+        archive,
+        lambda states, goals: np.abs(states[:, 0] - goals[:, 0]) < 0.5,
+        config.options,
+        max_budget=20,
+        max_horizon=20,
+        queries=4,
+        config=config,
+        rng=np.random.default_rng(4),
+    )
+    offline = OptionValue(2, 20, config)
+    count = 6
+    collected = OptionAttempts(
+        archive.observations[:count],
+        archive.observations[10:11].repeat(count, axis=0),
+        archive.observations[3 : 3 + count],
+        archive.observations[2 : 2 + count],
+        np.full(count, 2, np.int32),
+        np.full(count, 20, np.int32),
+        np.full(count, NEVER, np.int32),
+        np.arange(count) % 2 == 0,
+    )
+    run = OptionRunConfig(
+        value=config, online=OnlineConfig(rounds=1, updates=3, posterior=True)
+    )
+    corrected, _ = correct(
+        lambda value, index: (
+            [
+                {
+                    "arm": "collect",
+                    "steps": 1,
+                    "success": False,
+                    "first_success_step": None,
+                    "decisions": 1,
+                    "goal_choices": 0,
+                }
+            ],
+            [collected],
+        ),
+        offline,
+        options,
+        archive.observations,
+        20,
+        run,
+        seed=lambda index: index,
+        out=tmp_path,
+    )
+    saved = weights(corrected)
+    for name, value in weights(offline).items():
+        if name.startswith("v."):
+            np.testing.assert_array_equal(saved[name], value)
+    assert any(
+        not np.array_equal(saved[name], saved["v." + name[len("v_posterior.") :]])
+        for name in saved
+        if name.startswith("v_posterior.")
+    )
+    restored = restore_option_value(2, 20, config, saved)
+    assert restored.v_posterior is not None

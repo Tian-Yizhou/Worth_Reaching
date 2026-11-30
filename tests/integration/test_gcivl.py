@@ -252,3 +252,56 @@ def test_scene_executor_cli_trains_and_scores_official_tasks(tmp_path):
         text=True,
     )
     assert json.loads((again / "summary.json").read_text())["arms"] == summary["arms"]
+
+    # A posterior correction from the same offline value, then evaluated again.
+    from worth_reaching.models.training import load_weights
+
+    posterior = tmp_path / "options-posterior"
+    subprocess.run(
+        [
+            "wr",
+            "scene-options",
+            "--regions",
+            regions,
+            "--offline-from",
+            options,
+            "--out",
+            posterior,
+            *option_flags,
+            "--posterior",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    manifest = json.loads((posterior / "manifest.json").read_text())
+    assert manifest["offline_from"] == str(options)
+    assert manifest["recipe"]["online"]["posterior"] is True
+    saved, earlier = (
+        load_weights(run / "option-weights.pt") for run in (posterior, options)
+    )
+    for name, value in earlier["offline"].items():
+        np.testing.assert_array_equal(saved["offline"][name], value)
+    assert any(name.startswith("v_posterior.") for name in saved["online"])
+    reused = tmp_path / "options-posterior-again"
+    subprocess.run(
+        [
+            "wr",
+            "scene-options",
+            "--regions",
+            regions,
+            "--trained",
+            posterior,
+            "--out",
+            reused,
+            *option_flags,
+            "--posterior",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (
+        json.loads((reused / "summary.json").read_text())["arms"]
+        == json.loads((posterior / "summary.json").read_text())["arms"]
+    )
