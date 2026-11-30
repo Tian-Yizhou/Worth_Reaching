@@ -141,6 +141,10 @@ def test_planner_switches_to_a_cached_candidate_and_falls_back_to_the_goal():
             base = latents[:, 0].astype(np.float64)
             return np.stack((base - 0.01, base + 0.01))
 
+        def state_score(self, states, goal, budget, cost):
+            base = states[:, 0].astype(np.float64)
+            return np.stack((base - 0.01, base + 0.01))
+
     acted = []
     planner = OptionPlanner(
         Completion(),
@@ -211,6 +215,41 @@ def test_planner_switches_to_a_cached_candidate_and_falls_back_to_the_goal():
     start, *later = first_only.log.decisions
     assert start["explored"] and not start["goal"]
     assert later and all(d["goal"] and not d["explored"] for d in later)
+
+    # Commit-first keeps the first option for its whole duration even when a cached
+    # candidate is far better, then switches and decides as usual.
+    committed = OptionPlanner(
+        Completion(),
+        Value(),
+        lambda observation, latent: np.zeros(2),
+        key=0,
+        limit=50,
+        config=PlannerConfig(commit_first=True),
+        action_size=2,
+    )
+    committed._propose = lambda goal, remaining: [
+        Option(option.latent, option.duration, committed.step, source=option.source)
+        for option in sampled
+    ]
+    target = np.array([0.0, 0.0], np.float32)
+    committed(np.zeros(2, np.float32), target)
+    first_option = committed.current.option
+    assert not first_option.goal and first_option.duration == 5
+    committed.cache.append(Option(np.array([2.0, 0.0], np.float32), 30, committed.step))
+    for _ in range(4):
+        committed(np.zeros(2, np.float32), target)
+    assert committed.current.option is first_option and not committed.log.switches
+    committed(np.zeros(2, np.float32), target)
+    assert [d["trigger"] for d in committed.log.decisions] == ["start", "duration"]
+    end = committed.log.commit_end
+    assert end["step"] == 5 and end["duration"] == 5 and not end["goal"]
+    assert end["start_to_latent"] == end["reached_to_latent"] == pytest.approx(0.3)
+    assert end["state_value_latent"] == pytest.approx(0.3)
+    assert end["state_value_reached"] == pytest.approx(0.0)
+    # The new decision replaced the cache; past the first option switching resumes.
+    committed.cache.append(Option(np.array([2.0, 0.0], np.float32), 30, committed.step))
+    committed(np.zeros(2, np.float32), target)
+    assert committed.log.switches == 1
 
 
 def test_attempts_split_an_episode_at_each_pursued_option_and_stop_at_success():

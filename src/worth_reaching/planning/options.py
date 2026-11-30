@@ -57,6 +57,10 @@ class PlannerConfig:
     """Pursue a sampled candidate drawn as `explore` draws it at the first decision,
     then plan greedily. Its value carries no selection, so comparing it with the
     realized return checks the value's calibration apart from the argmax."""
+    commit_first: bool = False
+    """Pursue the first decision's option for its whole commanded duration, without
+    switching or new candidates, then plan as usual. The realized return is then that
+    option's own return, which its value estimates."""
 
     def __post_init__(self) -> None:
         if (
@@ -109,6 +113,11 @@ class PlannerLog:
     """Each new decision: its trigger, the chosen option and the values it compared."""
     switch_log: list[dict] = field(default_factory=list)
     """Each switch among cached candidates, with the values before and after."""
+    commit_end: dict | None = None
+    """Under `commit_first`, where the committed option left the agent: latent
+    distances from the start and from the reached state to the option's latent and to
+    the goal, and V at the reached state and at the option's latent. None if the
+    episode succeeded or ended first."""
 
 
 class OptionPlanner:
@@ -130,6 +139,7 @@ class OptionPlanner:
         self.step = 0
         self.current: Selected | None = None
         self.cache: list[Option] = []
+        self.start_latent: np.ndarray | None = None
         self.log = PlannerLog()
 
     def encode(self, observation: np.ndarray) -> np.ndarray:
@@ -163,10 +173,12 @@ class OptionPlanner:
             return "start"
         option = self.current.option
         if self._left(option, remaining) <= 0:
+            if self._committed():
+                self._log_commit_end(state, target, remaining)
             return "duration"
-        if not self.config.interrupt:
-            return None
         config = self.config
+        if not config.interrupt or self._committed():
+            return None
         if config.surprise is not None:
             for step, latent in option.path:
                 if step == self.step:
@@ -201,6 +213,40 @@ class OptionPlanner:
             self.log.pursued.append((self.step, chosen.latent, chosen.duration))
         return None
 
+    def _committed(self) -> bool:
+        """Whether the first decision's option is still committed to."""
+        return (
+            self.config.commit_first
+            and len(self.log.decisions) == 1
+            and not self.log.switches
+        )
+
+    def _log_commit_end(self, state, target, remaining: int) -> None:
+        """Did the committed option reach its latent, and what did the value expect?
+
+        Offline, an option's latent is where the demonstrator was after its duration,
+        so the value learns the option as if the executor always arrived there. V at
+        the latent against V at the reached state measures what that assumption adds.
+        """
+        option, first = self.current.option, self.log.decisions[0]
+        start = self.start_latent
+        values = self.value.state_score(
+            np.stack([state, option.latent]), target, remaining, self.config.time_cost
+        ).mean(axis=0)
+        self.log.commit_end = {
+            "step": self.step,
+            "duration": first["duration"],
+            "goal": option.goal,
+            "value": first["value"],
+            "start_to_latent": float(np.linalg.norm(option.latent - start)),
+            "reached_to_latent": float(np.linalg.norm(option.latent - state)),
+            "start_to_goal": float(np.linalg.norm(target - start)),
+            "reached_to_goal": float(np.linalg.norm(target - state)),
+            "latent_to_goal": float(np.linalg.norm(target - option.latent)),
+            "state_value_reached": float(values[0]),
+            "state_value_latent": float(values[1]),
+        }
+
     def _score(self, state, target, options: list[Option], remaining: int):
         return self.value.score(
             state,
@@ -215,6 +261,8 @@ class OptionPlanner:
 
     def _decide(self, observation, goal, state, target, remaining, trigger):
         config, options = self.config, []
+        if trigger == "start":
+            self.start_latent = state
         if config.subgoals:
             options = self._propose(goal, remaining)
             self.log.generations += 1

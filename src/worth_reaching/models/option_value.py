@@ -242,6 +242,23 @@ class OptionValue(nn.Module):
         )
 
     @torch.no_grad()
+    def state_score(
+        self, states: np.ndarray, goal: np.ndarray, budget: int, cost: float
+    ) -> np.ndarray:
+        """V of each latent state toward one goal, shape (heads, states)."""
+        count = len(states)
+        return (
+            self.state(
+                tensor(states),
+                tensor(np.broadcast_to(goal, (count, goal.size))),
+                tensor(np.full(count, budget)),
+                tensor(np.full(count, cost)),
+            )
+            .numpy()
+            .astype(np.float64)
+        )
+
+    @torch.no_grad()
     def update_target(self) -> None:
         for target, online in zip(
             self.q_target.parameters(), self.q.parameters(), strict=True

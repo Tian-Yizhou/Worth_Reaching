@@ -128,8 +128,9 @@ Arm = tuple[str, PlannerConfig | str]
 
 def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, Arm]:
     """Bounds, direct latent pursuit, both values with and without faster routes, and
-    ablations of the corrected value with faster routes. The random-first ablation
-    measures the value's calibration without selection at the first decision."""
+    ablations of the corrected value with faster routes. The random-first and
+    commit-first arms measure the value's calibration with and without selection at
+    the first decision."""
     planner, cost = config.planner, config.eval_costs[-1]
     fast = replace(planner, time_cost=cost, proposal_budgets=config.fast_budgets)
     result: dict[str, Arm] = {bound: (ONLINE, bound) for bound in bounds}
@@ -153,6 +154,14 @@ def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, A
     result[f"online/fast_random_first@{cost:g}"] = (
         ONLINE,
         replace(fast, explore_first=True),
+    )
+    result[f"online/fast_commit_first@{cost:g}"] = (
+        ONLINE,
+        replace(fast, commit_first=True),
+    )
+    result[f"online/fast_random_commit_first@{cost:g}"] = (
+        ONLINE,
+        replace(fast, explore_first=True, commit_first=True),
     )
     return result
 
@@ -290,6 +299,7 @@ def record(arm: str, seed: int, task, policy, success: bool, steps: int, first):
             "first_decision": decisions[0] if decisions else None,
             "decision_log": decisions,
             "switch_log": policy.log.switch_log,
+            "commit_end": policy.log.commit_end,
         }
     return row
 
