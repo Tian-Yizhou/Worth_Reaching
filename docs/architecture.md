@@ -24,11 +24,14 @@ The `src/worth_reaching/` package groups code by responsibility.
 | `tasks/<family>/scripts/` | Hold task-specific setup and collection launchers and their supporting files |
 | `data/` | Represent public completion examples and masked trajectory windows, read shared OGBench archives and record experiment artifacts |
 | `models/` | Encode observations by reconstruction or by latent prediction with outcome supervision, predict masked latent positions and sample residual trajectories |
+| `data/tokens.py`, `models/transformer.py` | Tokenize flat public observations per task; Transformer encoder with slot pooling, causal predictor, DiT velocity field and slot pooling for the value and executor heads |
 | `models/option_value.py` | Label hindsight options from an archive and fit the budget-conditioned option value with semi-Markov expectile backups; online, freeze that state value as a prior and fit a posterior on the planner's own choices |
 | `models/training.py` | Configure Lightning trainers, step-indexed batches, checkpoints and logs |
 | `evaluation/` | Shared-bank selector comparison, region calibration and arms, the closed-loop goal pursuit and option-planner runs shared by Maze2D and Scene, and Scene evaluation and reachability |
 | `cli.py` | Connect configurations to training and evaluation commands |
 | `tasks/pointmaze/` | Own the Maze2D task specifications, dataset and simulator adapters, controller, experiment commands and paired probes |
+| `tasks/babyai/`, `tasks/craftax/` | Tokenized BabyAI pickup levels and Craftax-Classic: tokenizers, demonstration collection, evaluator-side goal observations from the bot or expert, and success tests |
+| `evaluation/token_options.py` | Train all six stages on a tokenized task and evaluate the option planner |
 | `tasks/dependency_grid/` | Define switchable goals with ordered prerequisites, collect public trajectories, and evaluate declared or learned targets through paired execution |
 | `tasks/budget_routes/` | Sample latent goals, compose executable prefixes and assess rare routes under a shared learned transition scorer |
 | `planning/goals.py` | Share stage semantics for every task: pursue declared goals in order until arrival, deadline or termination, abandon the rest after a miss, and record how each stage ended. The task supplies the target its executor consumes and the arrival rule |

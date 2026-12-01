@@ -1,0 +1,426 @@
+"""Train and evaluate the full method on a tokenized task, in one run.
+
+The six stages run in order, each on the frozen outputs of the ones before: the
+encoder E (masked latent prediction, variance-covariance, outcome supervision), the
+predictor P and the residual flow F on frozen latents, the latent-goal executor, the
+offline option value from hindsight options, and the online correction from the
+executor's attempts on training resets. A finished world model can be reused with
+`world_model`, so the downstream stages can be repeated on the same E, P and F.
+
+Evaluation follows the Maze2D and Scene option runs: every arm plays the same
+development resets. A reset comes with a goal observation from the task's own
+demonstrator (the BabyAI bot, the Craftax expert), as OGBench gives goal observations;
+the planner never sees the demonstrator's route. Direct pursuit of the encoded goal
+with the latent executor isolates the executor.
+"""
+
+import gzip
+import json
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
+from hashlib import sha256
+from importlib import import_module
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from worth_reaching.data.artifacts import code_revision, write_json
+from worth_reaching.data.ogbench import StateArchive, load_state_archive
+from worth_reaching.evaluation import options as shared
+from worth_reaching.evaluation.options import OFFLINE, ONLINE, OptionRunConfig
+from worth_reaching.models.continuous_completion import (
+    BudgetedCompletionConfig,
+    LearnedCompletion,
+    fit,
+    label_outcomes,
+    observation_statistics,
+)
+from worth_reaching.models.gcivl import GCIVLConfig, fit_gcivl
+from worth_reaching.models.option_value import (
+    NEVER,
+    fit_option_value,
+    label_options,
+    value_range,
+)
+from worth_reaching.models.training import (
+    describe,
+    load_weights,
+    save_weights,
+    stream_seed,
+    weights,
+)
+from worth_reaching.planning.options import OptionPlanner, surprise_threshold
+
+SCHEMA = "token_options_v1"
+WEIGHTS_FILE = "weights.pt"
+SEED_BASE = {"train": 9001, "dev": 43001, "test": 83001}
+"""Online training resets start at 9001, above the archive's demonstration resets
+(1 to 5000) and below the development resets."""
+
+
+@dataclass(frozen=True, slots=True)
+class TokenTask:
+    archive: str
+    observation_size: int
+    action_size: int
+    tokenizer: str
+    action_limit: int
+    module: str
+    """Task module with `reached` and `GoalTask`."""
+    arguments: tuple = ()
+
+    def goal_task(self):
+        return import_module(self.module).GoalTask(*self.arguments)
+
+    @property
+    def reached(self):
+        return import_module(self.module).reached
+
+
+BABYAI = "worth_reaching.tasks.babyai.environment"
+TASKS = {
+    "babyai-keycorridor": TokenTask(
+        "results/datasets/babyai/keycorridor/train.npz", 148, 7, "babyai", 270,
+        BABYAI, ("keycorridor",),
+    ),
+    "babyai-unlockpickup": TokenTask(
+        "results/datasets/babyai/unlockpickup/train.npz", 148, 7, "babyai", 576,
+        BABYAI, ("unlockpickup",),
+    ),
+    "babyai-keycorridor-large": TokenTask(
+        "results/datasets/babyai/keycorridor-large/train.npz", 148, 7, "babyai", 1080,
+        BABYAI, ("keycorridor-large",),
+    ),
+    "craftax": TokenTask(
+        "results/datasets/craftax/train.npz", 1345, 17, "craftax", 300,
+        "worth_reaching.tasks.craftax.environment", (300,),
+    ),
+}  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class TokenOptionConfig(OptionRunConfig):
+    completion: BudgetedCompletionConfig = field(
+        default_factory=lambda: BudgetedCompletionConfig(
+            backbone="transformer", representation="predictive", latent_size=64
+        )
+    )
+    executor: GCIVLConfig = field(
+        default_factory=lambda: GCIVLConfig(
+            updates=300_000, normalize_goals=True, success="task", discrete=True
+        )
+    )
+    validation_episodes: float = 0.05
+    max_trajectories: int | None = None
+
+
+def _split(archive: StateArchive, share: float):
+    """Hold out the last episodes for predictor validation."""
+    count = max(1, int(len(archive.ends) * share))
+    cut = int(archive.ends[-count - 1]) + 1
+
+    def part(begin: int, stop: int) -> StateArchive:
+        ends = archive.ends[(archive.ends >= begin) & (archive.ends < stop)] - begin
+        finals = np.zeros(stop - begin, dtype=bool)
+        finals[ends] = True
+        return StateArchive(
+            archive.observations[begin:stop],
+            archive.actions[begin:stop],
+            ends,
+            np.flatnonzero(~finals),
+            archive.fingerprint,
+        )
+
+    return part(0, cut), part(cut, len(archive.observations))
+
+
+def _windows(archive, config: BudgetedCompletionConfig, size, rng):
+    return archive.sample_windows(
+        rng,
+        size,
+        history=config.history,
+        queries=config.queries,
+        max_horizon=config.max_horizon,
+        max_action_budget=config.max_action_budget,
+    )
+
+
+def train_world_model(task: TokenTask, train, validation, config, out: Path):
+    completion = config.completion
+    rng = np.random.default_rng([completion.seed, 800])
+    outcomes = label_outcomes(
+        train,
+        task.reached,
+        completion.outcome_pairs,
+        max_budget=task.action_limit,
+        rng=np.random.default_rng([completion.seed, 804]),
+    )
+    mean, scale = observation_statistics(train.observations, completion)
+    return fit(
+        _windows(train, completion, completion.windows, rng),
+        _windows(validation, completion, 512, np.random.default_rng(801)),
+        mean,
+        scale,
+        completion,
+        out / "checkpoints",
+        outcomes=outcomes,
+    )
+
+
+def world_model_weights(model: LearnedCompletion) -> dict:
+    return {
+        **model.weights,
+        "mean": model.mean,
+        "scale": model.scale,
+        "flow_scale": model.flow_scale.numpy(),
+    }
+
+
+def _one_hot(executor, action_size: int):
+    if not executor.config.discrete:
+        return executor.act
+
+    def act(observation, latent):
+        return np.eye(action_size, dtype=np.float32)[
+            int(executor.act(observation, latent))
+        ]
+
+    return act
+
+
+_WORKER: dict = {}
+
+
+def _start_worker(task_name, completion, executor, values, arm_configs):
+    torch.set_num_threads(1)
+    task = TASKS[task_name]
+    _WORKER.update(
+        task=task,
+        env=task.goal_task(),
+        completion=completion,
+        act=_one_hot(executor, task.action_size),
+        values=values,
+        arms=arm_configs,
+    )
+
+
+def rollout(env, seed: int, limit: int, policy):
+    observation, goal = env.reset(seed)
+    trajectory, first = [observation], None
+    for step in range(1, limit + 1):
+        outcome = env.step(policy(observation, goal))
+        observation = outcome.observation
+        trajectory.append(observation)
+        if outcome.success and first is None:
+            first = step
+        if outcome.done:
+            break
+    return goal, step, first, np.stack(trajectory)
+
+
+def _play(batch: list[tuple[str, int]], collect: bool = False):
+    worker, rows, collected = _WORKER, [], []
+    limit = worker["task"].action_limit
+    for arm, seed in batch:
+        value, setting = worker["arms"][arm]
+        key = stream_seed(
+            worker["completion"].config.seed, seed, list(worker["arms"]).index(arm)
+        )
+        policy = OptionPlanner(
+            worker["completion"],
+            worker["values"][value],
+            worker["act"],
+            key,
+            limit,
+            setting,
+            action_size=worker["task"].action_size,
+        )
+        goal, steps, first, trajectory = rollout(worker["env"], seed, limit, policy)
+        rows.append(
+            shared.record(arm, seed, None, policy, first is not None, steps, first)
+        )
+        if collect:
+            attempt = shared.attempts(policy, trajectory, goal, first, limit)
+            if attempt is not None:
+                collected.append(attempt)
+    return rows, collected
+
+
+def _map(
+    task_name, completion, executor, values, arm_configs, planned, workers, collect
+):
+    shards = [planned[index::workers] for index in range(workers)]
+    with ProcessPoolExecutor(
+        len(shards),
+        mp_context=get_context("spawn"),
+        initializer=_start_worker,
+        initargs=(task_name, completion, executor, values, arm_configs),
+    ) as pool:
+        results = list(pool.map(partial(_play, collect=collect), shards))
+    return (
+        [row for shard, _ in results for row in shard],
+        [attempt for _, shard in results for attempt in shard],
+    )
+
+
+def run(
+    task_name: str,
+    out: Path,
+    config: TokenOptionConfig,
+    *,
+    split: str = "dev",
+    repeats: int = 64,
+    workers: int = 8,
+    world_model: Path | None = None,
+    archive_path: Path | None = None,
+) -> dict:
+    task = TASKS[task_name]
+    if archive_path is not None:
+        task = replace(task, archive=str(archive_path))
+    completion = config.completion
+    if completion.tokenizer != task.tokenizer or (
+        completion.max_action_budget != task.action_limit
+    ):
+        raise ValueError("The completion config must match the task's tokens and limit")
+    out.mkdir(parents=True, exist_ok=False)
+    archive = load_state_archive(
+        Path(task.archive),
+        observation_size=task.observation_size,
+        action_size=task.action_size,
+        max_trajectories=config.max_trajectories,
+    )
+    train, validation = _split(archive, config.validation_episodes)
+    if world_model is None:
+        model = train_world_model(task, train, validation, config, out)
+    else:
+        model = LearnedCompletion.from_weights(
+            completion, load_weights(world_model / WEIGHTS_FILE)["completion"]
+        )
+    surprise = surprise_threshold(
+        model,
+        _windows(validation, completion, 512, np.random.default_rng(801)),
+        stream_seed(completion.seed, 7200),
+        config.surprise_quantile,
+    )
+    latents = model.encode_observations(train.observations)
+    seed = completion.seed
+    executor = fit_gcivl(
+        train,
+        task.action_size,
+        config.executor,
+        seed=seed,
+        out=out / "checkpoints" / "executor",
+        goal_features=latents,
+        reached=task.reached if config.executor.success == "task" else None,
+    )
+    options = label_options(
+        train,
+        task.reached,
+        config.value.options,
+        max_budget=task.action_limit,
+        max_horizon=completion.max_horizon,
+        queries=completion.queries,
+        config=config.value,
+        rng=np.random.default_rng([seed, 7100]),
+    )
+    offline = fit_option_value(
+        options,
+        latents,
+        task.action_limit,
+        config.value,
+        seed=seed,
+        out=out / "checkpoints" / "value",
+    )
+    collection = config.collection_arms(surprise)
+    episodes = config.online.episodes
+
+    def collect(value, index):
+        begin = SEED_BASE["train"] + index * episodes
+        planned = [
+            (arm, s) for s in range(begin, begin + episodes) for arm in collection
+        ]
+        return _map(
+            task_name,
+            model,
+            executor,
+            {ONLINE: value},
+            collection,
+            planned,
+            workers,
+            True,
+        )
+
+    online, rounds = shared.correct(
+        collect,
+        offline,
+        options,
+        latents,
+        task.action_limit,
+        config,
+        seed=lambda index: stream_seed(seed, 7300, index),
+        out=out,
+    )
+    values = {OFFLINE: offline, ONLINE: online}
+    save_weights(
+        out / WEIGHTS_FILE,
+        {"completion": world_model_weights(model), "executor": weights(executor)}
+        | {name: weights(value) for name, value in values.items()},
+    )
+    labels = {
+        "labeled_options": int(len(options.first)),
+        "labeled_goal_reached_share": float((options.first < NEVER).mean()),
+        "offline_value_range": value_range(
+            offline.eval(), options, latents, config.eval_costs[-1]
+        ),
+    }
+    evaluated = replace(config, planner=replace(config.planner, surprise=surprise))
+    arm_configs = shared.option_arms(evaluated, ())
+    seeds = list(range(SEED_BASE[split], SEED_BASE[split] + repeats))
+    write_json(
+        out / "manifest.json",
+        {
+            "schema": SCHEMA,
+            "task": task_name,
+            "task_spec": asdict(task),
+            "archive_sha256": archive.fingerprint,
+            "world_model": str(world_model) if world_model else None,
+            "recipe": {
+                "completion": json.loads(json.dumps(asdict(completion))),
+                "executor": asdict(config.executor),
+                **config.recipe,
+            },
+            "weights_sha256": sha256((out / WEIGHTS_FILE).read_bytes()).hexdigest(),
+            "labels": labels,
+            "rounds": rounds,
+            "surprise_threshold": surprise,
+            "action_limit": task.action_limit,
+            "split": split,
+            "seeds": seeds,
+            "arms": {
+                name: {"value": value, "planner": asdict(setting)}
+                for name, (value, setting) in arm_configs.items()
+            },
+            "compute": {**describe(), "eval_workers": workers},
+            "code_revision": code_revision(),
+        },
+    )
+    planned = [(arm, s) for s in seeds for arm in arm_configs]
+    rows, _ = _map(
+        task_name, model, executor, values, arm_configs, planned, workers, False
+    )
+    rows.sort(key=lambda row: (row["arm"], row["seed"]))
+    with gzip.open(out / "attempts.jsonl.gz", "wt", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+    summary = {
+        "labels": labels,
+        "rounds": rounds,
+        "surprise_threshold": surprise,
+        "evaluation_environment_steps": sum(row["steps"] for row in rows),
+        **shared.summarize(rows),
+    }
+    write_json(out / "summary.json", summary)
+    return summary

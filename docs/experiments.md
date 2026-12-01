@@ -338,6 +338,18 @@ At a decision the planner samples `--samples` flow routes, takes every query off
 
 The arms are `direct` (tracker toward the goal), `oracle` (shortest-path waypoints) and `direct_latent` (the latent executor toward the encoded goal). For each value, `offline` and `online`, `options@λ` runs at each `--eval-costs` value and `fast@λ` at the last one. Three ablations of `online/fast` at the last cost remove the goal candidate (`fast_no_goal`), switching and the value and surprise triggers (`fast_no_interrupt`), or every offset but the first (`fast_fixed_duration`). A fourth, `fast_random_first`, pursues a randomly drawn sampled candidate at the first decision and then plans greedily, so the value of its first option carries no selection. It is usually switched away from within a step, so its return bounds that option's value from above. `fast_commit_first` and `fast_random_commit_first` pursue the greedy or a random first option for its whole commanded duration without switching or new candidates, then plan as usual, so each return is the first option's own return and the gap to its value splits into selection bias and optimism. Their rows carry `commit_end`: the latent distances from the start and from the state where the committed option ended to the option's latent and to the goal, and the value of both states, which shows whether the value assumes the executor arrives. Each arm reports success, first success step, paired differences from `direct` and `direct_latent`, its share of the oracle gap, candidate generations and switches per episode, decisions by trigger, the share of decisions that chose the goal and the mean chosen duration. Each planner row in `attempts.jsonl.gz` keeps `decision_log`, with the trigger, the chosen option and its source, whether it was explored, its value, the goal's value and the best sampled value at every decision, the number of candidates, the spread across heads of the chosen option and the goal, the mean and median sampled value, and a held-out value (each head's value of the candidate the other heads rank first, averaged), and `switch_log` with the values before and after each switch. A smoke run uses `--eval-repeats 1 --executor-updates 2 --executor-batch-size 16 --value-updates 2 --value-options 64 --samples 2 --online-rounds 1 --online-episodes 2 --online-updates 2`.
 
+## Plan with tokenized observations in BabyAI and Craftax
+
+Install `--extra tokens`. Collect demonstrations once (about 20 minutes on CPU): `bash local-file/scripts/run_token_collection.sh` writes `results/datasets/babyai/<level>/train.npz` and `results/datasets/craftax/train.npz` in the OGBench layout. The Craftax expert checkpoint comes from `python src/worth_reaching/tasks/craftax/scripts/fetch_craftax_expert.py`.
+
+`wr token-options` trains all six stages on one task and evaluates the planner arms on development resets:
+
+```bash
+JAX_PLATFORMS=cpu uv run wr token-options --task craftax --posterior --out results/token-craftax
+```
+
+Tasks: `babyai-keycorridor` (limit 270), `babyai-unlockpickup` (576), `babyai-keycorridor-large` (1080) and `craftax` (300). `--world-model` reuses E, P and F of an earlier run; `--backbone mlp` runs the MLP world model on the same data as an internal baseline. Arms are those of the Maze2D and Scene runs without the direct and oracle bounds; differences are paired with direct latent pursuit.
+
 ## Run state-based OGBench Scene
 
 Install the locked `ogbench` extra and select a Lightning training extra. With the default compute configuration, `wr devices` reports the selected backend and all visible GPUs. The Scene executor and completion model both use the same Lightning training path. Evaluation steps the MuJoCo environment on the host. [Compute configuration](#compute-devices)
@@ -383,6 +395,18 @@ uv run --no-sync wr scene-regions --executor "$executor_run" --out "$run_dir/reg
 The arms and modes match Maze2D. The observation arms hand decoded states or region realizations to the frozen executor. The latent arms hand `z` to the latent-goal executor. Native arrival at a declared target applies the official scene predicate and a 4 cm end-effector match after projecting the target's button states onto one-hot values. Scene has no privileged path planner, so direct execution is the only bound. A target makes progress when more of the cube, drawer, window and two buttons match the goal in the target than in the current observation. Region supports are log densities, which avoids underflow in the 40-feature observation and leaves quantile-calibrated decisions unchanged.
 
 `--models` reuses the world model, decoder and latent executor of an earlier run with the same recipe, so evaluation settings can change without retraining. `summary.json` reports every arm overall and by task. A smoke run uses `--config configs/pointmaze/completion-smoke.toml --latent-updates 2 --region-updates 2 --decoder-windows 8 --eval-repeats 1 --sample-repeats 1`.
+
+### Plan with latent options in Scene, with the Transformer backbone
+
+`configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#transformer-backbone)). Pool latent goals and value inputs by their slots:
+
+```bash
+uv run wr scene-regions --executor results/scene-executor-dev.v8X3cF/seed-7 \
+  --config configs/scene/transformer.toml --latent-normalize-goals \
+  --latent-success task --latent-goal-slots 4 --task 4 --task 5 --out results/scene-regions-tf
+uv run wr scene-options --regions results/scene-regions-tf --posterior --value-slots 4 \
+  --out results/scene-options-tf
+```
 
 ### Plan with latent options in Scene
 

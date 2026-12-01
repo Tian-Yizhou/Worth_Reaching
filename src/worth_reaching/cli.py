@@ -14,8 +14,12 @@ from worth_reaching.tasks.dependency_grid.cli import (
 )
 from worth_reaching.tasks.ogbench_manipulation.spec import SCENE, TASKS
 from worth_reaching.tasks.pointmaze.cli import register_commands as register_pointmaze
+from worth_reaching.token_cli import register_commands as register_tokens
 
 EXPERIMENT_MODULES = {
+    "minigrid",
+    "craftax",
+    "jax",
     "gymnasium",
     "gymnasium_robotics",
     "h5py",
@@ -119,6 +123,7 @@ def _scene_regions(args: argparse.Namespace) -> dict[str, object]:
             batch_size=args.latent_batch_size,
             normalize_goals=args.latent_normalize_goals,
             success=args.latent_success,
+            goal_slots=args.latent_goal_slots,
         ),
         recall_levels=tuple(args.recall_levels),
         region_samples=args.region_samples,
@@ -189,6 +194,7 @@ def main() -> None:
     register_dependency_grid(commands)
     register_budget_routes(commands)
     pointmaze = register_pointmaze(commands)
+    register_tokens(commands)
     scene = commands.add_parser(
         "scene-latent",
         help="Train and evaluate latent planning on state-based OGBench Scene",
@@ -322,6 +328,12 @@ def main() -> None:
         default="row",
         help="Reward the executor for reaching the goal's archive row or for the "
         "task's success test",
+    )
+    scene_regions.add_argument(
+        "--latent-goal-slots",
+        type=int,
+        default=0,
+        help="Pool latent goals of this many slots by attention (transformer encoder)",
     )
     scene_regions.add_argument("--region-updates", type=int, default=3000)
     scene_regions.add_argument("--region-width", type=int, default=128)
