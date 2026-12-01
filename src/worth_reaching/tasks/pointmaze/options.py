@@ -159,6 +159,7 @@ def _train(frozen, train, latents, options, limit, config, out, fingerprint):
         seed=seed,
         out=out / "checkpoints" / "executor",
         goal_features=latents,
+        reached=reached if config.executor.success == "task" else None,
     )
     value = fit_option_value(
         options,
@@ -177,7 +178,11 @@ def _load(trained: Path, frozen: FrozenRun, limit: int, config: MazeOptionConfig
         raise ValueError(f"Expected a pointmaze-options run in {trained}")
     # Evaluation depends on the executor and value only, not on how they were
     # collected; the manifest keeps the earlier run's full recipe.
-    if any(manifest["recipe"][part] != config.recipe[part] for part in TRAINED_PARTS):
+    saved = manifest["recipe"]
+    # Runs before goal normalization existed fed raw goals to the executor.
+    legacy = {"normalize_goals": False, "success": "row"}
+    saved = saved | {"executor": legacy | saved["executor"]}
+    if any(saved[part] != config.recipe[part] for part in TRAINED_PARTS):
         raise ValueError(f"The executor or value recipe differs from {trained}")
     if manifest["source_weights_sha256"] != frozen.weights_sha256:
         raise ValueError(f"{trained} was trained on a different world model")

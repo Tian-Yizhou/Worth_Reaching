@@ -168,6 +168,7 @@ def _train(train, validation, config: SceneRegionConfig, out: Path):
         seed=seed,
         out=out / "checkpoints" / "latent-executor",
         goal_features=completion.encode_observations(train.observations),
+        reached=scene_success if config.latent_executor.success == "task" else None,
     )
     save_weights(
         out / WEIGHTS_FILE,
@@ -194,7 +195,16 @@ def _load(models_run: Path, config: SceneRegionConfig):
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"Expected a scene-regions run in {models_run}")
     saved = manifest["regions"]
-    saved = {**saved, "completion": {**LEGACY_RECIPE, **saved["completion"]}}
+    saved = {
+        **saved,
+        "completion": {**LEGACY_RECIPE, **saved["completion"]},
+        # Runs before goal normalization existed fed raw goals to the executor.
+        "latent_executor": {
+            "normalize_goals": False,
+            "success": "row",
+            **saved["latent_executor"],
+        },
+    }
     for name in ("completion", "region", "latent_executor"):
         if saved[name] != json.loads(json.dumps(asdict(getattr(config, name)))):
             raise ValueError(f"The {name} recipe differs from {models_run}")

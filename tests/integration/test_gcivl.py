@@ -62,6 +62,63 @@ def test_gcivl_batches_label_goals_within_trajectories(tmp_path):
     )
 
 
+def test_gcivl_task_success_labels_goals_by_the_success_test(tmp_path):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from worth_reaching.data.ogbench import load_state_archive
+    from worth_reaching.models.gcivl import GCIVLBatches, GCIVLConfig, fit_gcivl
+
+    _archive(np, tmp_path / "play.npz", 1)
+    archive = load_state_archive(
+        tmp_path / "play.npz", observation_size=40, action_size=5
+    )
+    archive.observations[:] = np.arange(30, dtype=np.float32)[:, None]
+
+    def reached(states, goals):
+        return np.abs(states[..., 0] - goals[..., 0]) <= 2
+
+    config = GCIVLConfig(batch_size=512, width=8, depth=1, success="task")
+    batch = GCIVLBatches(archive, config, (3,), None, reached)(0)
+    observation, _, _, value_goal, _, reward, mask = batch
+    # Any goal the test accepts ends the episode, not only the state's own row.
+    near = (observation[:, 0] - value_goal[:, 0]).abs() <= 2
+    assert torch.equal(reward == 0, near) and torch.equal(mask == 0, near)
+    assert bool((near & (observation[:, 0] != value_goal[:, 0])).any())
+    with pytest.raises(ValueError, match="success test"):
+        fit_gcivl(archive, 5, config, seed=0, out=tmp_path / "missing")
+
+
+def test_gcivl_standardizes_goals_by_training_statistics(tmp_path):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from worth_reaching.data.ogbench import load_state_archive
+    from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
+    from worth_reaching.models.training import restore_weights, weights
+
+    _archive(np, tmp_path / "play.npz", 2)
+    archive = load_state_archive(
+        tmp_path / "play.npz", observation_size=40, action_size=5
+    )
+    features = np.random.default_rng(0).normal(3.0, 5.0, (30, 4)).astype(np.float32)
+    config = GCIVLConfig(updates=2, batch_size=16, width=8, depth=1)
+    normalized = GCIVLConfig(
+        updates=2, batch_size=16, width=8, depth=1, normalize_goals=True
+    )
+    model = fit_gcivl(
+        archive, 5, normalized, seed=0, out=tmp_path / "norm", goal_features=features
+    ).cpu()
+    goals = model.normalize(torch.tensor(features)).numpy()
+    np.testing.assert_allclose(goals.mean(0), 0, atol=1e-5)
+    np.testing.assert_allclose(goals.std(0), 1, atol=1e-4)
+    # The statistics travel with the weights; a raw executor's weights are unchanged.
+    restored = restore_weights(GCIVL(40, 4, 5, normalized), weights(model))
+    assert torch.equal(restored.goal_scale, model.goal_scale)
+    raw = GCIVL(40, 4, 5, config)
+    assert "goal_mean" not in weights(raw)
+    goal = torch.tensor(features[:3])
+    assert torch.equal(raw.normalize(goal), goal)
+
+
 def test_scene_executor_cli_trains_and_scores_official_tasks(tmp_path):
     np = pytest.importorskip("numpy")
     pytest.importorskip("ogbench")

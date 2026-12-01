@@ -7,9 +7,19 @@ the advantage V(s', g) − V(s, g). With a constant standard deviation, the acto
 log-likelihood loss is a weighted squared error on the mean action.
 
 The goal can be a state or, for a latent-conditioned executor, a feature row aligned
-with the archive, such as the frozen encoding of every observation.
+with the archive, such as the frozen encoding of every observation. Goals are fed to
+the networks as they are, or, with `normalize_goals`, standardized per dimension by
+the statistics of the training goals, so the executor's settings do not depend on the
+scale of a particular encoder.
+
+The value goal counts as reached either when the state is that very archive row
+(`success = "row"`, as in OGBench) or when the task's own success test holds between
+the state and the goal's observation (`success = "task"`). With a latent goal that
+stands for every state the success test cannot tell apart, the task test asks the
+executor for what the goal means rather than for one exact state.
 """
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +30,9 @@ from torch import Tensor, nn
 
 from worth_reaching.data.ogbench import StateArchive
 from worth_reaching.models.training import tensor, train_stage
+
+SUCCESS_TESTS = ("row", "task")
+Reached = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +49,12 @@ class GCIVLConfig:
     value_p_current: float = 0.2
     value_p_trajectory: float = 0.5
     value_p_random: float = 0.3
+    normalize_goals: bool = False
+    success: str = "row"
 
     def __post_init__(self) -> None:
+        if self.success not in SUCCESS_TESTS:
+            raise ValueError(f"Use a success test in {SUCCESS_TESTS}")
         probabilities = (
             self.value_p_current,
             self.value_p_trajectory,
@@ -97,9 +114,26 @@ class GCIVL(nn.Module):
         self.actor = layer_norm_mlp(
             observation_size + goal_size, config.width, action_size, config.depth
         )
+        if config.normalize_goals:
+            self.register_buffer("goal_mean", torch.zeros(goal_size))
+            self.register_buffer("goal_scale", torch.ones(goal_size))
+
+    def set_goal_statistics(self, goals: np.ndarray) -> None:
+        """Standardize goals by these training goals' per-dimension statistics."""
+        self.goal_mean.copy_(tensor(goals.mean(0)))
+        self.goal_scale.copy_(tensor(goals.std(0) + 1e-6))
+
+    def normalize(self, goal: Tensor) -> Tensor:
+        if not self.config.normalize_goals:
+            return goal
+        return (goal - self.goal_mean) / self.goal_scale
+
+    def policy(self, observation: Tensor, goal: Tensor) -> Tensor:
+        """The mean action for an already normalized goal."""
+        return self.actor(torch.cat((observation, goal), dim=-1))
 
     def forward(self, observation: Tensor, goal: Tensor) -> Tensor:
-        return self.actor(torch.cat((observation, goal), dim=-1))
+        return self.policy(observation, self.normalize(goal))
 
     @torch.no_grad()
     def act(self, observation: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -124,6 +158,8 @@ class GCIVLBatches:
     seed: tuple[int, ...]
     goal_features: np.ndarray | None = None
     """Goal inputs aligned with archive rows; the observations when omitted."""
+    reached: Reached | None = None
+    """The task's success test on (states, goal observations), for `success = "task"`."""
 
     def __call__(self, step: int):
         archive, config = self.archive, self.config
@@ -147,8 +183,12 @@ class GCIVLBatches:
         actor_goals = np.round(
             np.minimum(rows + 1, final) * fraction + final * (1 - fraction)
         ).astype(np.int64)
-        successes = (rows == value_goals).astype(np.float32)
         observations = archive.observations
+        if config.success == "task":
+            successes = self.reached(observations[rows], observations[value_goals])
+        else:
+            successes = rows == value_goals
+        successes = successes.astype(np.float32)
         return (
             tensor(observations[rows]),
             tensor(observations[rows + 1]),
@@ -170,6 +210,7 @@ def gcivl_loss(model: GCIVL, batch):
     """Return error terms whose squared means equal the OGBench value and actor losses."""
     observation, following, action, value_goal, actor_goal, reward, mask = batch
     config = model.config
+    value_goal, actor_goal = model.normalize(value_goal), model.normalize(actor_goal)
     model.update_target()
     with torch.no_grad():
         next_first, next_second = model.target(following, value_goal)
@@ -191,7 +232,7 @@ def gcivl_loss(model: GCIVL, batch):
     return (
         (weight.sqrt() * (first_target - first), None),
         (weight.sqrt() * (second_target - second), None),
-        (scale * (model(observation, actor_goal) - action), None),
+        (scale * (model.policy(observation, actor_goal) - action), None),
     )
 
 
@@ -203,17 +244,22 @@ def fit_gcivl(
     seed: int,
     out: Path,
     goal_features: np.ndarray | None = None,
+    reached: Reached | None = None,
     resume: Path | None = None,
 ) -> GCIVL:
     if goal_features is not None and len(goal_features) != len(archive.observations):
         raise ValueError("Goal features must align with the archive rows")
+    if (config.success == "task") != (reached is not None):
+        raise ValueError("Pass the task's success test exactly when success is 'task'")
     torch.manual_seed(seed)
     observation_size = archive.observations.shape[-1]
     goals = archive.observations if goal_features is None else goal_features
     model = GCIVL(observation_size, goals.shape[-1], action_size, config)
+    if config.normalize_goals:
+        model.set_goal_statistics(goals)
     return train_stage(
         model,
-        GCIVLBatches(archive, config, (seed, 900), goal_features),
+        GCIVLBatches(archive, config, (seed, 900), goal_features, reached),
         gcivl_loss,
         steps=config.updates,
         learning_rate=config.learning_rate,

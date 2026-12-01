@@ -78,7 +78,10 @@ def _pointmaze_options(args: argparse.Namespace) -> dict[str, object]:
 
     config = MazeOptionConfig(
         executor=GCIVLConfig(
-            updates=args.executor_updates, batch_size=args.executor_batch_size
+            updates=args.executor_updates,
+            batch_size=args.executor_batch_size,
+            normalize_goals=args.executor_normalize_goals,
+            success=args.executor_success,
         ),
         **settings(args),
     )
@@ -212,6 +215,18 @@ def register_commands(commands) -> argparse.ArgumentParser:
     options.add_argument("--eval-workers", type=int, default=1)
     options.add_argument("--executor-updates", type=int, default=300_000)
     options.add_argument("--executor-batch-size", type=int, default=1024)
+    options.add_argument(
+        "--executor-normalize-goals",
+        action="store_true",
+        help="Standardize latent goals by the training encodings' statistics",
+    )
+    options.add_argument(
+        "--executor-success",
+        choices=("row", "task"),
+        default="row",
+        help="Reward the executor for reaching the goal's archive row or for the "
+        "task's success test",
+    )
     add_option_arguments(options)
     options.set_defaults(run=_pointmaze_options, extra="pointmaze")
     return pointmaze
