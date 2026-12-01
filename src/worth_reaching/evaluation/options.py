@@ -255,6 +255,7 @@ def settings(args: argparse.Namespace) -> dict:
             updates=args.value_updates,
             options=args.value_options,
             heads=args.value_heads,
+            slots=args.value_slots,
             time_costs=tuple(args.time_costs),
         ),
         "online": OnlineConfig(
@@ -362,11 +363,12 @@ def _mean(values) -> float | None:
 
 
 def summarize(rows: list[dict], *, bootstrap_seed: int = 20) -> dict:
-    """Per-arm success and timing, with start-paired differences from direct."""
+    """Per-arm success and timing, with start-paired differences from direct (and
+    from direct latent pursuit; tasks without a direct controller have only that)."""
     by_arm: dict[str, dict[tuple, dict]] = {}
     for row in rows:
         by_arm.setdefault(row["arm"], {})[(row["task"] or 0, row["seed"])] = row
-    starts = sorted(by_arm[DIRECT])
+    starts = sorted(by_arm[DIRECT if DIRECT in by_arm else DIRECT_LATENT])
     draws = np.random.default_rng(bootstrap_seed).integers(
         len(starts), size=(2000, len(starts))
     )
@@ -374,8 +376,8 @@ def summarize(rows: list[dict], *, bootstrap_seed: int = 20) -> dict:
     def success(name):
         return np.array([by_arm[name][start]["success"] for start in starts], float)
 
-    direct = success(DIRECT)
-    oracle = success(ORACLE) if ORACLE in by_arm else None
+    direct = success(DIRECT) if DIRECT in by_arm else None
+    oracle = success(ORACLE) if ORACLE in by_arm and direct is not None else None
     arms = {}
     for name, grouped in sorted(by_arm.items()):
         trials = [grouped[start] for start in starts]

@@ -17,6 +17,11 @@ The value goal counts as reached either when the state is that very archive row
 the state and the goal's observation (`success = "task"`). With a latent goal that
 stands for every state the success test cannot tell apart, the task test asks the
 executor for what the goal means rather than for one exact state.
+
+For tokenized tasks, `goal_slots` pools a slot-structured latent goal into one vector
+by attention before each network, and `tokenizer` encodes observations with a small
+Transformer pooled to one vector. With `discrete` actions the actor outputs logits and
+advantage-weighted regression becomes weighted cross-entropy.
 """
 
 from collections.abc import Callable
@@ -51,6 +56,14 @@ class GCIVLConfig:
     value_p_random: float = 0.3
     normalize_goals: bool = False
     success: str = "row"
+    discrete: bool = False
+    """Categorical actions, given one-hot in the archive."""
+    goal_slots: int = 0
+    """Pool latent goals of this many slots by attention; 0 feeds them flat."""
+    tokenizer: str = ""
+    """Encode observations with a Transformer over these tokens; empty feeds them flat."""
+    token_width: int = 64
+    token_depth: int = 1
 
     def __post_init__(self) -> None:
         if self.success not in SUCCESS_TESTS:
@@ -85,17 +98,73 @@ def layer_norm_mlp(
     return nn.Sequential(*layers)
 
 
+def _flat_keys(state_dict, prefix, *_) -> None:
+    for key in [k for k in state_dict if k.startswith(prefix)]:
+        rest = key[len(prefix) :]
+        if rest.split(".")[0].isdigit():
+            state_dict[f"{prefix}mlp.{rest}"] = state_dict.pop(key)
+
+
+def accept_flat_keys(module: nn.Module) -> None:
+    """Load weights saved when the module was a bare MLP (keys `0.weight`, ...) into
+    its `mlp` attribute, so runs saved before pooling existed still restore. The hook
+    is a module-level function, so the module still pickles to worker processes."""
+    module._register_load_state_dict_pre_hook(_flat_keys)
+
+
+class Network(nn.Module):
+    """An MLP on the observation and goal, each optionally pooled from tokens or
+    slots first."""
+
+    def __init__(
+        self,
+        observation_size: int,
+        goal_size: int,
+        output_size: int,
+        config: GCIVLConfig,
+    ):
+        super().__init__()
+        from worth_reaching.models.transformer import (
+            SlotPool,
+            TokenEncoder,
+            TransformerConfig,
+        )
+
+        self.observation = self.goal = None
+        if config.tokenizer:
+            self.observation = TokenEncoder(
+                config.tokenizer,
+                config.token_width,
+                TransformerConfig(
+                    width=config.token_width, depth=config.token_depth, slots=1
+                ),
+            )
+            observation_size = config.token_width
+        if config.goal_slots:
+            self.goal = SlotPool(goal_size, config.goal_slots, config.token_width)
+            goal_size = config.token_width
+        self.mlp = layer_norm_mlp(
+            observation_size + goal_size, config.width, output_size, config.depth
+        )
+        accept_flat_keys(self)
+
+    def forward(self, observation: Tensor, goal: Tensor) -> Tensor:
+        if self.observation is not None:
+            observation = self.observation(observation)
+        if self.goal is not None:
+            goal = self.goal(goal)
+        return self.mlp(torch.cat((observation, goal), dim=-1))
+
+
 class ValuePair(nn.Module):
     def __init__(self, observation_size: int, goal_size: int, config: GCIVLConfig):
         super().__init__()
-        size = observation_size + goal_size
         self.heads = nn.ModuleList(
-            layer_norm_mlp(size, config.width, 1, config.depth) for _ in range(2)
+            Network(observation_size, goal_size, 1, config) for _ in range(2)
         )
 
     def forward(self, observation: Tensor, goal: Tensor) -> tuple[Tensor, Tensor]:
-        features = torch.cat((observation, goal), dim=-1)
-        first, second = (head(features)[..., 0] for head in self.heads)
+        first, second = (head(observation, goal)[..., 0] for head in self.heads)
         return first, second
 
 
@@ -111,9 +180,7 @@ class GCIVL(nn.Module):
         self.config = config
         self.value = ValuePair(observation_size, goal_size, config)
         self.target = deepcopy(self.value).requires_grad_(False)
-        self.actor = layer_norm_mlp(
-            observation_size + goal_size, config.width, action_size, config.depth
-        )
+        self.actor = Network(observation_size, goal_size, action_size, config)
         if config.normalize_goals:
             self.register_buffer("goal_mean", torch.zeros(goal_size))
             self.register_buffer("goal_scale", torch.ones(goal_size))
@@ -129,17 +196,19 @@ class GCIVL(nn.Module):
         return (goal - self.goal_mean) / self.goal_scale
 
     def policy(self, observation: Tensor, goal: Tensor) -> Tensor:
-        """The mean action for an already normalized goal."""
-        return self.actor(torch.cat((observation, goal), dim=-1))
+        """The mean action, or action logits, for an already normalized goal."""
+        return self.actor(observation, goal)
 
     def forward(self, observation: Tensor, goal: Tensor) -> Tensor:
         return self.policy(observation, self.normalize(goal))
 
     @torch.no_grad()
     def act(self, observation: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        return (
-            self(tensor(observation)[None], tensor(goal)[None])[0].clamp(-1, 1).numpy()
-        )
+        """The mean action clipped to [-1, 1], or the most likely discrete action."""
+        output = self(tensor(observation)[None], tensor(goal)[None])[0]
+        if self.config.discrete:
+            return output.argmax().numpy()
+        return output.clamp(-1, 1).numpy()
 
     @torch.no_grad()
     def update_target(self) -> None:
@@ -227,12 +296,17 @@ def gcivl_loss(model: GCIVL, batch):
         value = sum(model.value(observation, actor_goal)) / 2
         next_value = sum(model.value(following, actor_goal)) / 2
         scale = torch.clamp(torch.exp(config.alpha * (next_value - value)), max=100.0)
+    output = model.policy(observation, actor_goal)
+    if config.discrete:
+        log_likelihood = (output.log_softmax(-1) * action).sum(-1)
+        actor = (scale * -log_likelihood).clamp_min(0).add(1e-8).sqrt()
+    else:
         # A unit-variance Gaussian log-likelihood sums half squared errors over actions.
-        scale = (scale * action.shape[-1] / 2).sqrt()[:, None]
+        actor = (scale * action.shape[-1] / 2).sqrt()[:, None] * (output - action)
     return (
         (weight.sqrt() * (first_target - first), None),
         (weight.sqrt() * (second_target - second), None),
-        (scale * (model.policy(observation, actor_goal) - action), None),
+        (actor, None),
     )
 
 

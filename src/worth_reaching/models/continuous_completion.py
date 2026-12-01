@@ -11,6 +11,12 @@ latent distance from the state to the goal, labeled with the task's own success 
 archive segments. States the success test cannot tell apart are pulled together, so
 latent distance follows what decides success, with no hand-chosen features. A decoder
 is then fitted on the frozen encoder for diagnostics.
+
+`backbone = "transformer"` replaces the MLPs with Transformers on tokenized
+observations (`models/transformer.py`): a token encoder pooled into latent slots, with
+masked latent prediction (context tokens dropped from the online encoder's input), a
+causal sequence predictor, and a DiT velocity field for the residual flow. Its
+predictor reads no raw observation features, only latents, actions, budget and offsets.
 """
 
 from collections.abc import Callable
@@ -41,8 +47,15 @@ from worth_reaching.models.training import (
     train_stage,
     weights,
 )
+from worth_reaching.models.transformer import (
+    DiTVelocity,
+    SequencePredictor,
+    TokenEncoder,
+    TransformerConfig,
+)
 
 REPRESENTATIONS = ("reconstruction", "predictive")
+BACKBONES = ("mlp", "transformer")
 LEGACY_RECIPE = {
     "representation": "reconstruction",
     "outcome_weight": 10.0,
@@ -81,9 +94,26 @@ class CompletionConfig:
     """Weight of the variance-covariance regularizer in the predictive encoder's loss."""
     outcome_pairs: int = 200_000
     """Archive segments labeled with the success test for outcome supervision."""
+    backbone: str = "mlp"
+    """`mlp` (flat observations) or `transformer` (tokenized observations)."""
+    tokenizer: str = ""
+    """Registered tokenizer of the task's observations, for the transformer backbone."""
+    transformer: TransformerConfig = TransformerConfig()
     max_action_budget: ClassVar[int | None] = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.transformer, dict):
+            object.__setattr__(
+                self, "transformer", TransformerConfig(**self.transformer)
+            )
+        if self.backbone not in BACKBONES or (
+            self.backbone == "transformer"
+            and (not self.tokenizer or self.latent_size % self.transformer.slots)
+        ):
+            raise ValueError(
+                "Use a known backbone; the transformer needs a tokenizer and a latent "
+                "size divisible by its slots"
+            )
         if (
             not 0 <= self.seed < 2**32
             or min(
@@ -136,6 +166,78 @@ class LatentTrajectory(nn.Module):
         return self.net(features).reshape(-1, self.queries, self.latent_size)
 
 
+def make_codec(config: CompletionConfig, observation_size: int) -> ObservationCodec:
+    codec = ObservationCodec(config.width, config.latent_size, observation_size)
+    if config.backbone == "transformer":
+        codec.encoder = TokenEncoder(
+            config.tokenizer, config.latent_size, config.transformer
+        )
+    return codec
+
+
+def make_predictor(
+    feature_size: int, action_size: int, config: CompletionConfig, *, head=False
+) -> nn.Module:
+    """The predictor P, or with `head` the narrower JEPA head that trains E."""
+    if config.backbone == "mlp":
+        return LatentTrajectory(feature_size, config)
+    predictor = SequencePredictor(
+        config.latent_size,
+        action_size,
+        config.history,
+        config.queries,
+        config.transformer,
+        depth=1 if head else None,
+    )
+    if predictor.feature_size != feature_size:
+        raise ValueError("Predictor features do not match the sequence layout")
+    return predictor
+
+
+def make_flow(size: int, condition_size: int, config: CompletionConfig) -> nn.Module:
+    if config.backbone == "mlp":
+        return flow.RouteFlow(size, condition_size, config.flow_width)
+    return DiTVelocity(size, condition_size, config.queries, config.transformer)
+
+
+def observation_statistics(
+    observations: np.ndarray, config: CompletionConfig
+) -> tuple[np.ndarray, np.ndarray]:
+    """Standardization of flat observations; tokenizers that decode categorical codes
+    read raw values."""
+    size = observations.shape[-1]
+    if config.backbone == "transformer":
+        from worth_reaching.data.tokens import tokenizer
+
+        if not tokenizer(config.tokenizer).standardize:
+            return np.zeros(size, np.float32), np.ones(size, np.float32)
+    flat = observations.reshape(-1, size)
+    return flat.mean(0), flat.std(0) + 1e-6
+
+
+def compute_device(rows: int, threshold: int = 4096) -> torch.device:
+    """Use a GPU for large frozen-model passes when one is visible."""
+    return torch.device(
+        "cuda" if torch.cuda.is_available() and rows > threshold else "cpu"
+    )
+
+
+@torch.no_grad()
+def _chunked(module: nn.Module, function, inputs: tuple[Tensor, ...], chunk: int):
+    """Apply `function(*inputs)` in row chunks on the compute device, back on CPU."""
+    device = compute_device(len(inputs[0]))
+    module.to(device)
+    try:
+        return torch.cat(
+            [
+                function(*(v[begin : begin + chunk].to(device) for v in inputs)).cpu()
+                for begin in range(0, len(inputs[0]), chunk)
+            ]
+        )
+    finally:
+        module.cpu()
+
+
 def _features(
     encode: Callable[[Tensor], Tensor],
     observations: Tensor,
@@ -150,6 +252,19 @@ def _features(
     present = present.bool()
     history = encode(observations).masked_fill(~present[..., None], 0)
     actions = actions.masked_fill(~present[..., None], 0)
+    if config.backbone == "transformer":
+        # The layout `SequencePredictor.unpack` reads: latents, actions and budget only.
+        return torch.cat(
+            (
+                history.flatten(1),
+                actions.flatten(1),
+                present.float(),
+                encode(goal),
+                remaining[:, None] / (config.max_action_budget or config.max_horizon),
+                offsets / config.max_horizon,
+            ),
+            dim=-1,
+        )
     return torch.cat(
         (
             history.flatten(1),
@@ -183,8 +298,14 @@ def public_features(
     mean: np.ndarray,
     scale: np.ndarray,
     config: CompletionConfig,
+    chunk: int = 512,
 ) -> Tensor:
-    return _features(codec.encode, *_context_tensors(context, mean, scale), config)
+    return _chunked(
+        codec,
+        lambda *values: _features(codec.encode, *values, config),
+        _context_tensors(context, mean, scale),
+        chunk,
+    )
 
 
 def _flow_condition(features: Tensor, forecast: Tensor) -> Tensor:
@@ -216,15 +337,31 @@ class LearnedCompletion:
             or not bool((torch.isfinite(flow_scale) & (flow_scale > 0)).all())
         ):
             raise ValueError("Invalid completion normalization or latent scale")
-        codec = ObservationCodec(config.width, config.latent_size, mean.size)
-        predictor = LatentTrajectory(
-            values["predictor"]["net.0.weight"].shape[1], config
-        )
+        codec = make_codec(config, mean.size)
+        size = config.queries * config.latent_size
+        if config.backbone == "mlp":
+            predictor = LatentTrajectory(
+                values["predictor"]["net.0.weight"].shape[1], config
+            )
+            generator = flow.load_parameters(size, values["flow"])
+        else:
+            actions = values["predictor"]["step.weight"].shape[1] - config.latent_size
+            predictor = make_predictor(
+                SequencePredictor(
+                    config.latent_size,
+                    actions,
+                    config.history,
+                    config.queries,
+                    config.transformer,
+                ).feature_size,
+                actions,
+                config,
+            )
+            features = values["flow"]["context.0.weight"].shape[1]
+            generator = make_flow(size, features + size, config)
+            restore_weights(generator, values["flow"])
         restore_weights(codec, values["codec"])
         restore_weights(predictor, values["predictor"])
-        generator = flow.load_parameters(
-            config.queries * config.latent_size, values["flow"]
-        )
         return cls(config, codec, predictor, generator, mean, scale, flow_scale)
 
     @property
@@ -244,16 +381,15 @@ class LearnedCompletion:
 
     @torch.no_grad()
     def encode_observations(
-        self, observations: np.ndarray, chunk: int = 65536
+        self, observations: np.ndarray, chunk: int = 2048
     ) -> np.ndarray:
         """Frozen encodings of raw observations, row by row."""
-        normalized = (observations - self.mean) / self.scale
-        return np.concatenate(
-            [
-                self.codec.encode(tensor(normalized[begin : begin + chunk])).numpy()
-                for begin in range(0, len(normalized), chunk)
-            ]
-        ).astype(np.float32)
+        normalized = tensor((observations - self.mean) / self.scale)
+        return (
+            _chunked(self.codec, self.codec.encode, (normalized,), chunk)
+            .numpy()
+            .astype(np.float32)
+        )
 
     @torch.no_grad()
     def decode(self, latent: Tensor) -> np.ndarray:
@@ -396,11 +532,11 @@ def label_outcomes(
 class PredictiveEncoder(nn.Module):
     """Trains an encoder by latent prediction and outcome supervision."""
 
-    def __init__(self, encoder: nn.Module, feature_size: int, config):
+    def __init__(self, encoder: nn.Module, feature_size: int, action_size: int, config):
         super().__init__()
         self.encoder, self.config = encoder, config
         self.target = deepcopy(encoder).requires_grad_(False)
-        self.predictor = LatentTrajectory(feature_size, config)
+        self.predictor = make_predictor(feature_size, action_size, config, head=True)
         self.budget = mlp(1, 64, 1, layers=1)
 
     @torch.no_grad()
@@ -438,7 +574,14 @@ def predictive_loss(model: PredictiveEncoder, batch):
     *context, targets, states, goals, budgets, reached = batch
     config = model.config
     model.update_target()
-    features = _features(model.encoder, *context, config)
+    encode = model.encoder
+    if config.backbone == "transformer" and config.transformer.token_mask:
+        # Masked latent prediction: the online encoder sees context observations
+        # with tokens dropped; the EMA target encodes the full future observations.
+        def encode(observations):
+            return model.encoder(observations, drop=config.transformer.token_mask)
+
+    features = _features(encode, *context, config)
     with torch.no_grad():
         encoded = model.target(targets)
     rows = len(targets)
@@ -476,7 +619,7 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
     targets = tensor((training.targets - mean) / scale)
     observations = targets.flatten(0, 1)
     torch.manual_seed(stream_seed(config.seed, 601))
-    codec = ObservationCodec(config.width, config.latent_size, observations.shape[-1])
+    codec = make_codec(config, observations.shape[-1])
     batches = RandomBatches((observations,), config.batch_size, (config.seed, 601))
     if config.representation == "reconstruction":
         return train_stage(
@@ -495,7 +638,12 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
         codec.encode, *(value[:1] for value in windows[:-1]), config
     ).shape[-1]
     trained = train_stage(
-        PredictiveEncoder(codec.encoder, feature_size, config),
+        PredictiveEncoder(
+            codec.encoder,
+            feature_size,
+            training.context.incoming_actions.shape[-1],
+            config,
+        ),
         PredictiveBatches(
             windows,
             (
@@ -513,9 +661,8 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
         out=out / "encoder",
         resume=stage_resume(resume, "encoder"),
     )
-    codec.encoder = trained.encoder.requires_grad_(False)
-    with torch.no_grad():
-        encoded = codec.encode(observations)
+    codec.encoder = trained.encoder.requires_grad_(False).eval()
+    encoded = _chunked(codec, codec.encode, (observations,), 2048)
     # The decoder is fitted alone on the frozen encodings, for diagnostics.
     codec.decoder = train_stage(
         codec.decoder,
@@ -549,12 +696,15 @@ def fit(
     validation_features = public_features(
         codec, validation.context, mean, scale, config
     )
-    with torch.no_grad():
-        encoded_targets = codec.encode(targets)
-        validation_targets = codec.encode(tensor((validation.targets - mean) / scale))
+    encoded_targets = _chunked(codec, codec.encode, (targets,), 256)
+    validation_targets = _chunked(
+        codec, codec.encode, (tensor((validation.targets - mean) / scale),), 256
+    )
     torch.manual_seed(stream_seed(config.seed, 602))
     predictor = train_stage(
-        LatentTrajectory(features.shape[-1], config),
+        make_predictor(
+            features.shape[-1], training.context.incoming_actions.shape[-1], config
+        ),
         RandomBatches(
             (features, encoded_targets), config.batch_size, (config.seed, 602)
         ),
@@ -566,8 +716,7 @@ def fit(
         validation=(validation_features, validation_targets),
         stopping=config.predictor_stopping,
     )
-    with torch.no_grad():
-        forecast = predictor(features)
+    forecast = _chunked(predictor, predictor, (features,), 512)
     generator, flow_scale = flow.fit(
         _flow_condition(features, forecast),
         encoded_targets - forecast,
@@ -578,6 +727,7 @@ def fit(
         batch_size=config.flow_batch_size,
         out=out / "flow",
         resume=stage_resume(resume, "flow"),
+        make=lambda size, condition: make_flow(size, condition, config),
     )
     return LearnedCompletion(
         config, codec, predictor, generator, mean, scale, flow_scale
