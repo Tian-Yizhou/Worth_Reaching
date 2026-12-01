@@ -2,6 +2,8 @@
 
 Use an environment-independent planner and a simulator-backed evaluator. At decision time each policy receives the public history, objective, remaining budget and any legitimate public action constraints. The evaluator owns simulator snapshots, future random keys and outcome labels. This boundary allows the same planner to operate in grid tasks, mazes and manipulation.
 
+The networks of the current method, their losses and the planning loop are summarized in the [model architecture](model_architecture.md).
+
 ## Proposed components
 
 | Component | Inputs and outputs | Responsibility |
