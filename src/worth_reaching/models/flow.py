@@ -61,12 +61,16 @@ def fit(
     width: int = 128,
     batch_size: int = 64,
     resume: Path | None = None,
+    make=None,
 ):
+    """`make(size, condition_size)` builds the velocity model; an MLP by default."""
     condition, residual = tensor(condition), tensor(residual)
     scale = residual.std(dim=(0, 1), correction=0).clamp_min(0.01)
     normalized = (residual / scale).flatten(1)
     torch.manual_seed(seed)
-    model = RouteFlow(normalized.shape[-1], condition.shape[-1], width)
+    model = (make or (lambda size, cond: RouteFlow(size, cond, width)))(
+        normalized.shape[-1], condition.shape[-1]
+    )
     batches = FlowBatches(
         RandomBatches((normalized, condition), batch_size, (seed, 1)), seed
     )

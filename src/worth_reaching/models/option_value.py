@@ -43,7 +43,7 @@ from worth_reaching.data.trajectory_windows import (
     ContinuousTrajectories,
     query_offsets,
 )
-from worth_reaching.models.gcivl import layer_norm_mlp
+from worth_reaching.models.gcivl import accept_flat_keys, layer_norm_mlp
 from worth_reaching.models.training import restore_weights, tensor, train_stage
 
 Reached = Callable[[np.ndarray, np.ndarray], np.ndarray]
@@ -72,6 +72,10 @@ class OptionValueConfig:
     """Share of terminal goals drawn from another trajectory."""
     bootstrap: float = 0.8
     """Probability that a head trains on a given row."""
+    slots: int = 0
+    """Pool slot-structured latents (state, goal, candidate) by attention before each
+    head's MLP; 0 feeds them flat."""
+    pool_width: int = 64
 
     def __post_init__(self) -> None:
         if (
@@ -197,18 +201,42 @@ class OptionAttempts:
         )
 
 
+class LatentHead(nn.Module):
+    """An MLP on `count` latents and some scalars, with the latents optionally pooled
+    from their slots first."""
+
+    def __init__(self, latent_size: int, count: int, scalars: int, config):
+        super().__init__()
+        self.sizes = (count * latent_size, scalars)
+        self.count, self.latent_size = count, latent_size
+        self.pool = None
+        if config.slots:
+            from worth_reaching.models.transformer import SlotPool
+
+            self.pool = SlotPool(latent_size, config.slots, config.pool_width)
+            latent_size = config.pool_width
+        self.mlp = layer_norm_mlp(
+            count * latent_size + scalars, config.width, 1, config.depth
+        )
+        accept_flat_keys(self)
+
+    def forward(self, features: Tensor) -> Tensor:
+        if self.pool is not None:
+            latents, scalars = features.split(self.sizes, -1)
+            latents = latents.unflatten(-1, (self.count, self.latent_size))
+            features = torch.cat((self.pool(latents).flatten(-2), scalars), -1)
+        return self.mlp(features)
+
+
 class OptionValue(nn.Module):
     def __init__(self, latent_size: int, max_budget: int, config: OptionValueConfig):
         super().__init__()
         self.config, self.max_budget = config, max_budget
-        q_size, v_size = 3 * latent_size + 3, 2 * latent_size + 2
         self.q = nn.ModuleList(
-            layer_norm_mlp(q_size, config.width, 1, config.depth)
-            for _ in range(config.heads)
+            LatentHead(latent_size, 3, 3, config) for _ in range(config.heads)
         )
         self.v = nn.ModuleList(
-            layer_norm_mlp(v_size, config.width, 1, config.depth)
-            for _ in range(config.heads)
+            LatentHead(latent_size, 2, 2, config) for _ in range(config.heads)
         )
         self.q_target = deepcopy(self.q).requires_grad_(False)
         self.v_posterior: nn.ModuleList | None = None

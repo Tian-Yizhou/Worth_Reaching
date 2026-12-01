@@ -68,7 +68,7 @@ The paper uses these public entry points.
 
 The shared masked trajectory completion model supplies the proposer for every task. It trains a public-history encoder and predictor to complete the hidden middle representations from both ends, then samples alternatives with residual flow matching. [Trajectory completion design](docs/trajectory-completion.md) · [Model configuration](docs/experiments.md#configure-a-completion-model)
 
-Runners outside the paper's main line were removed: Craftax collection and windows, KeyCorridor replay, the two-goal grid and its feedback training, AntMaze, Kuka stacking, OGBench Puzzle and the Maze2D first-target probe. Retrieve them from Git history if a follow-up needs them. [Running experiments](docs/experiments.md) · [Environments](docs/experiment_env.md)
+Runners outside the paper's main line were removed: the old Craftax windows, KeyCorridor replay, the two-goal grid and its feedback training, AntMaze, Kuka stacking, OGBench Puzzle and the Maze2D first-target probe. Retrieve them from Git history if a follow-up needs them. Craftax-Classic and BabyAI pickup levels returned as tokenized tasks for the Transformer backbone. [Running experiments](docs/experiments.md) · [Environments](docs/experiment_env.md)
 
 ## Evaluation protocol
 

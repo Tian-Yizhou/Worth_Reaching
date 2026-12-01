@@ -35,6 +35,11 @@ def completion_recipe(defaults: Recipe, args: argparse.Namespace) -> Recipe:
             expected = type(values[name])
             if expected is float and type(value) is int:
                 value = float(value)
+            if isinstance(value, dict) and hasattr(
+                values[name], "__dataclass_fields__"
+            ):
+                # A nested table, such as [model.transformer].
+                value = expected(**value)
             if type(value) is not expected:
                 raise ValueError(f"model.{name} requires {expected.__name__}")
             values[name] = value
@@ -58,6 +63,12 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--value-updates", type=int, default=200_000)
     parser.add_argument("--value-options", type=int, default=1_000_000)
     parser.add_argument("--value-heads", type=int, default=4)
+    parser.add_argument(
+        "--value-slots",
+        type=int,
+        default=0,
+        help="Pool slot-structured latents by attention before the value heads",
+    )
     parser.add_argument(
         "--time-costs",
         type=float,

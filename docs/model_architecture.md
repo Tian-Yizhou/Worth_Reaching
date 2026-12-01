@@ -1,6 +1,6 @@
 # Model Architecture
 
-A text version of the method figure. Every module is an MLP. Sizes are the Scene settings: latent size 32, width 512, a history of 4 steps, 8 query offsets, 4 value heads. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
+A text version of the method figure. Two backbones share the same stages, interfaces and planning loop: `mlp` (flat observations, every module an MLP; the earlier runs) and `transformer` (tokenized observations, [below](#transformer-backbone)). Sizes are the Scene settings: latent size 32, width 512, a history of 4 steps, 8 query offsets, 4 value heads. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
 
 ## Notation
 
@@ -94,3 +94,28 @@ Each stage is trained on the frozen outputs of the stages before it:
 3. Every step, `Q` re-scores the current option against the cached candidates and switches when another is clearly better. The planner samples again when `k*` runs out, the value drops, or `E(s_t)` leaves the predicted latent path.
 
 The terminal goal competes in every comparison, so intermediate goals are used only when `Q` rates them above going straight to `g`.
+
+## Transformer backbone
+
+`backbone = "transformer"` (`models/transformer.py`) keeps every interface: a latent is `S` slots of `d` (Scene: 4 × 8), flattened to one vector of size `S·d` wherever it is stored, scored or pursued.
+
+```
+ s (flat public vector) ─► tokenizer ─► tokens [N, F] + types + mask
+                                         │ per-type linear + type/index embeddings
+                                         ▼
+ (1) E: Transformer encoder (2 layers, width 128) ─► slot attention (S queries) ─► z = S × d
+       JEPA: online E sees context tokens with 25% dropped; E_ema sees full future observations
+ (2) P: causal Transformer over [z_g, b, (z_h, a_h) × 4, query(k_1 … k_8)] ─► ẑ_{k_1…k_8}
+ (3) F: DiT, one token per offset (noisy residual, ẑ_k, k), adaLN-Zero on flow time + context
+ (4) Q, V: per head, attention pooling of each latent's slots ─► MLP (as above)
+ (5) π: attention pooling of the goal's slots ─► MLP on observation and goal; categorical
+        actor (weighted cross-entropy) for discrete actions
+```
+
+| Tokenizer | Tokens per observation |
+|---|---|
+| Scene (40 features) | arm proprioception, cube, 2 buttons, drawer, window: 6 |
+| BabyAI (7×7×3 view + heading) | one per visible cell (object, color, state, position), heading: up to 50 |
+| Craftax-Classic symbolic (1345) | 63 terrain cells (blocks, mobs, position), 12 items, 4 vitals, 1 status: 80 |
+
+Tokenizers are parameter-free functions of the flat public vector, so archives, windows and attempt records keep flat observations and discrete actions are stored one-hot. The Transformer predictor reads only latents, actions, the budget and the offsets; the MLP predictor's two raw observation features (`observations[:, -1, :2]`, a Maze2D position) are not used.

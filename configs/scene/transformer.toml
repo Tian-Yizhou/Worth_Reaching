@@ -1,0 +1,32 @@
+# Scene world model with the Transformer backbone on tokenized observations
+# (models/transformer.py): a token encoder pooled into 4 latent slots and trained by
+# masked latent prediction with outcome supervision, a causal sequence predictor and a
+# DiT residual flow. Otherwise the settings of completion-predictive.toml.
+# Use with scene-regions --latent-goal-slots 4 and scene-options --value-slots 4.
+[model]
+windows = 200000
+batch_size = 512
+width = 512
+latent_size = 32
+codec_updates = 20000
+predictor_updates = 100000
+predictor_val_every = 1000
+predictor_patience = 20
+flow_updates = 100000
+flow_batch_size = 512
+learning_rate = 0.0003
+representation = "predictive"
+outcome_weight = 10.0
+variance_weight = 1.0
+outcome_pairs = 200000
+backbone = "transformer"
+tokenizer = "scene"
+
+[model.transformer]
+width = 128
+depth = 2
+heads = 4
+slots = 4
+token_mask = 0.25
+predictor_depth = 3
+flow_depth = 3
