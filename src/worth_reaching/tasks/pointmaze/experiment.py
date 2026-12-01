@@ -11,9 +11,11 @@ import numpy as np
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.data.trajectory_windows import MaskedBatch
 from worth_reaching.models.continuous_completion import (
+    LEGACY_RECIPE,
     BudgetedCompletionConfig,
     LearnedCompletion,
     fit,
+    label_outcomes,
 )
 from worth_reaching.models.training import (
     WEIGHTS_FILE,
@@ -28,7 +30,7 @@ from worth_reaching.tasks.pointmaze.dataset import (
     load_dataset,
     split_trajectories,
 )
-from worth_reaching.tasks.pointmaze.environment import SEED_BASE, PointMaze
+from worth_reaching.tasks.pointmaze.environment import SEED_BASE, PointMaze, reached
 from worth_reaching.tasks.pointmaze.spec import TASKS
 
 ALIGNED_SCHEMA = "pointmaze_latent_completion_v3"
@@ -298,6 +300,17 @@ def run(
         write_json(out / "split.json", episode_split)
         mean = train.observations.mean(axis=0)
         scale = np.maximum(train.observations.std(axis=0), 1e-3)
+        outcomes = (
+            label_outcomes(
+                train,
+                reached,
+                config.outcome_pairs,
+                max_budget=task.action_limit,
+                rng=np.random.default_rng([config.seed, 804]),
+            )
+            if config.representation == "predictive"
+            else None
+        )
         model = fit(
             training,
             validation_windows,
@@ -309,10 +322,11 @@ def run(
                 out,
                 resume,
                 legacy_defaults={
-                    "training": {"learning_rate": 0.001},
+                    "training": {"learning_rate": 0.001, **LEGACY_RECIPE},
                     "public_inputs": input_spec,
                 },
             ),
+            outcomes,
         )
         metrics = model.validate(validation_windows)
         write_json(out / "validation.json", metrics)

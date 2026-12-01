@@ -15,7 +15,7 @@ concurrency:
 jobs:
   cpu-contracts:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       JAX_PLATFORMS: cpu
     steps:

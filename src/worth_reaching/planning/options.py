@@ -49,9 +49,18 @@ class PlannerConfig:
     samples candidates. Shorter budgets give faster routes; the value still scores every
     candidate with the true remaining budget."""
     explore: float = 0.0
-    """Probability of pursuing a random candidate at a decision, for collecting the
-    executor's attempts. The draw is uniform over candidate sources (each proposal
-    budget and the terminal goal), then uniform within the source."""
+    """Probability of pursuing a random sampled candidate at a decision, for collecting
+    the executor's attempts. The draw is uniform over proposal budgets, then uniform
+    within the budget. The terminal goal is left out: collection tries it on every
+    training reset in an episode of its own."""
+    explore_first: bool = False
+    """Pursue a sampled candidate drawn as `explore` draws it at the first decision,
+    then plan greedily. Its value carries no selection, so comparing it with the
+    realized return checks the value's calibration apart from the argmax."""
+    commit_first: bool = False
+    """Pursue the first decision's option for its whole commanded duration, without
+    switching or new candidates, then plan as usual. The realized return is then that
+    option's own return, which its value estimates."""
 
     def __post_init__(self) -> None:
         if (
@@ -97,9 +106,19 @@ class PlannerLog:
     switches: int = 0
     triggers: dict[str, int] = field(default_factory=dict)
     """New decisions by cause: start, duration, value or surprise."""
-    pursued: list[tuple[int, np.ndarray]] = field(default_factory=list)
-    """Each option the executor started pursuing, as (step, latent)."""
+    pursued: list[tuple[int, np.ndarray, int, bool]] = field(default_factory=list)
+    """Each option the executor started pursuing, as (step, latent, duration, by_value),
+    with the duration it was commanded: at most this many actions. `by_value` is whether
+    the value chose it among several candidates, not exploration or a lone goal."""
     decisions: list[dict] = field(default_factory=list)
+    """Each new decision: its trigger, the chosen option and the values it compared."""
+    switch_log: list[dict] = field(default_factory=list)
+    """Each switch among cached candidates, with the values before and after."""
+    commit_end: dict | None = None
+    """Under `commit_first`, where the committed option left the agent: latent
+    distances from the start and from the reached state to the option's latent and to
+    the goal, and V at the reached state and at the option's latent. None if the
+    episode succeeded or ended first."""
 
 
 class OptionPlanner:
@@ -121,6 +140,7 @@ class OptionPlanner:
         self.step = 0
         self.current: Selected | None = None
         self.cache: list[Option] = []
+        self.start_latent: np.ndarray | None = None
         self.log = PlannerLog()
 
     def encode(self, observation: np.ndarray) -> np.ndarray:
@@ -135,7 +155,7 @@ class OptionPlanner:
         trigger = self._trigger(state, target, remaining)
         if trigger is not None:
             self.log.triggers[trigger] = self.log.triggers.get(trigger, 0) + 1
-            self._decide(observation, goal, state, target, remaining)
+            self._decide(observation, goal, state, target, remaining, trigger)
         action = np.asarray(
             self.act_latent(observation, self.current.option.latent), dtype=np.float32
         )
@@ -154,10 +174,12 @@ class OptionPlanner:
             return "start"
         option = self.current.option
         if self._left(option, remaining) <= 0:
+            if self._committed():
+                self._log_commit_end(state, target, remaining)
             return "duration"
-        if not self.config.interrupt:
-            return None
         config = self.config
+        if not config.interrupt or self._committed():
+            return None
         if config.surprise is not None:
             for step, latent in option.path:
                 if step == self.step:
@@ -166,7 +188,7 @@ class OptionPlanner:
         options = [option] + [other for other in self.cache if other is not option]
         options = [other for other in options if self._left(other, remaining) > 0]
         heads = self._score(state, target, options, remaining)
-        utility = heads.mean(axis=0) + config.risk * heads.std(axis=0)
+        utility = self._utility(heads)
         spread = heads.std(axis=0)
         if utility[0] < self.current.value - config.margin * self.current.spread:
             return "value"
@@ -176,10 +198,55 @@ class OptionPlanner:
         ):
             chosen = options[best]
             chosen.duration, chosen.start = self._left(chosen, remaining), self.step
+            self.log.switch_log.append(
+                {
+                    "step": self.step,
+                    "remaining": remaining,
+                    "duration": chosen.duration,
+                    "goal": chosen.goal,
+                    "source": chosen.source,
+                    "value": float(utility[best]),
+                    "previous_value": float(utility[0]),
+                }
+            )
             self.current = Selected(chosen, float(utility[best]), float(spread[best]))
             self.log.switches += 1
-            self.log.pursued.append((self.step, chosen.latent))
+            self.log.pursued.append((self.step, chosen.latent, chosen.duration, True))
         return None
+
+    def _committed(self) -> bool:
+        """Whether the first decision's option is still committed to."""
+        return (
+            self.config.commit_first
+            and len(self.log.decisions) == 1
+            and not self.log.switches
+        )
+
+    def _log_commit_end(self, state, target, remaining: int) -> None:
+        """Did the committed option reach its latent, and what did the value expect?
+
+        Offline, an option's latent is where the demonstrator was after its duration,
+        so the value learns the option as if the executor always arrived there. V at
+        the latent against V at the reached state measures what that assumption adds.
+        """
+        option, first = self.current.option, self.log.decisions[0]
+        start = self.start_latent
+        values = self.value.state_score(
+            np.stack([state, option.latent]), target, remaining, self.config.time_cost
+        ).mean(axis=0)
+        self.log.commit_end = {
+            "step": self.step,
+            "duration": first["duration"],
+            "goal": option.goal,
+            "value": first["value"],
+            "start_to_latent": float(np.linalg.norm(option.latent - start)),
+            "reached_to_latent": float(np.linalg.norm(option.latent - state)),
+            "start_to_goal": float(np.linalg.norm(target - start)),
+            "reached_to_goal": float(np.linalg.norm(target - state)),
+            "latent_to_goal": float(np.linalg.norm(target - option.latent)),
+            "state_value_reached": float(values[0]),
+            "state_value_latent": float(values[1]),
+        }
 
     def _score(self, state, target, options: list[Option], remaining: int):
         return self.value.score(
@@ -193,20 +260,24 @@ class OptionPlanner:
             self.config.time_cost,
         )
 
-    def _decide(self, observation, goal, state, target, remaining):
+    def _decide(self, observation, goal, state, target, remaining, trigger):
         config, options = self.config, []
+        if trigger == "start":
+            self.start_latent = state
         if config.subgoals:
             options = self._propose(goal, remaining)
             self.log.generations += 1
         if config.goal_candidate:
             options.append(Option(target, remaining, self.step, goal=True))
         heads = self._score(state, target, options, remaining)
-        utility = heads.mean(axis=0) + config.risk * heads.std(axis=0)
+        utility = self._utility(heads)
         best = int(np.argmax(utility))
-        if config.explore:
+        greedy = best
+        sources = sorted({option.source for option in options} - {-1})
+        explore = config.explore_first and trigger == "start"
+        if (config.explore or explore) and sources:
             rng = np.random.default_rng(stream_seed(self.key, self.step, 2))
-            if rng.random() < config.explore:
-                sources = sorted({option.source for option in options})
+            if rng.random() < config.explore or explore:
                 source = sources[int(rng.integers(len(sources)))]
                 members = [
                     i for i, option in enumerate(options) if option.source == source
@@ -217,17 +288,51 @@ class OptionPlanner:
             chosen, float(utility[best]), float(heads[:, best].std())
         )
         self.cache = options
-        self.log.pursued.append((self.step, chosen.latent))
+        by_value = best == greedy and len(options) > 1
+        self.log.pursued.append((self.step, chosen.latent, chosen.duration, by_value))
+        sampled = [i for i, option in enumerate(options) if not option.goal]
         self.log.decisions.append(
             {
                 "step": self.step,
+                "trigger": trigger,
                 "remaining": remaining,
                 "duration": chosen.duration,
                 "goal": chosen.goal,
+                "source": chosen.source,
+                "explored": best != greedy,
                 "value": float(utility[best]),
                 "goal_value": float(utility[-1]) if config.goal_candidate else None,
+                "best_sampled_value": float(utility[sampled].max())
+                if sampled
+                else None,
+                "candidates": len(options),
+                "spread": float(heads[:, best].std()),
+                "goal_spread": float(heads[:, -1].std())
+                if config.goal_candidate
+                else None,
+                "sampled_mean": float(utility[sampled].mean()) if sampled else None,
+                "sampled_median": float(np.median(utility[sampled]))
+                if sampled
+                else None,
+                "holdout_value": self._holdout(heads),
             }
         )
+
+    def _utility(self, heads: np.ndarray) -> np.ndarray:
+        return heads.mean(axis=0) + self.config.risk * heads.std(axis=0)
+
+    def _holdout(self, heads: np.ndarray) -> float:
+        """Each head's value of the candidate the other heads rank first, averaged.
+
+        The greedy choice's own utility is biased upward by the noise it was selected
+        for; a head that took no part in the selection is not, as far as the heads'
+        errors are independent. The gap between the two estimates that bias.
+        """
+        held = []
+        for head in range(len(heads)):
+            others = np.delete(heads, head, axis=0)
+            held.append(heads[head, int(np.argmax(self._utility(others)))])
+        return float(np.mean(held))
 
     def _propose(self, goal, remaining) -> list[Option]:
         completion, options = self.completion, []

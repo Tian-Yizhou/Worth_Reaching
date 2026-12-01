@@ -2,16 +2,18 @@
 
 Use an environment-independent planner and a simulator-backed evaluator. At decision time each policy receives the public history, objective, remaining budget and any legitimate public action constraints. The evaluator owns simulator snapshots, future random keys and outcome labels. This boundary allows the same planner to operate in grid tasks, mazes and manipulation.
 
+The networks of the current method, their losses and the planning loop are summarized in the [model architecture](model_architecture.md).
+
 ## Proposed components
 
 | Component | Inputs and outputs | Responsibility |
 | --- | --- | --- |
 | Environment adapter | Reset or step produces public observation, action specification, terminal flags and scoreable events | Map native actions and observations, apply task termination, pin rules and wrapper versions. Provide optional privileged branching to the evaluator through a separate interface. |
 | Trajectory recorder and split manifest | Episodes and policy versions produce trajectories, snapshot references and world-group splits | Preserve action order, termination reason and data provenance. All descendants of one root episode belong to its split. |
-| History encoder and world model | Public observation and action history produces a latent state. The starting history, terminal condition and time information determine predictions for the missing middle. | Learn task-relevant middle representations from complete training traces with variable-length masks. Action-conditioned forward predictions can also support execution checks. |
+| History encoder and world model | Public observation and action history produces a latent state. The starting history, terminal condition and time information determine predictions for the missing middle. | Learn task-relevant middle representations from complete training traces with variable-length masks. The continuous encoder can be trained by latent prediction with outcome supervision from the task's success test, so latent distance follows what decides success. Action-conditioned forward predictions can also support execution checks. |
 | Candidate proposer | Public history, terminal objective and budget produce candidate latent routes and next targets | Sample different middles for the same start and goal using a conditional generator. Use the same candidate interface for replay comparisons and retain proposal provenance. |
-| Goal representation and executor | Latent goal `z`, public history and budget produce primitive actions and a stop reason | A latent goal names the region of states given by a generative decoder `p(s | z)`. The planned executor conditions on `z` directly and judges arrival in latent space by encoder consistency or region support, so different concrete histories and actions can realize one goal. Declare the arrival rule and deadline before each prospective attempt. Current runners decode `z` to a single observation and use observation-conditioned executors. [Method](latent-subgoal-research.md#method) |
-| High-level planner | Current latent state, terminal goal and budget produce a target, duration or direct plan | Generate alternatives, score them with a budget-conditioned option value `Q(h, z, b)`, execute the first segment and replan from observed outcomes. |
+| Goal representation and executor | Latent goal `z`, public history and budget produce primitive actions | A latent goal is pursued as an option for at most `k` actions by one latent-goal executor; its meaning is where pursuing it lands, so there is no decoder target and no arrival test. The controlled tasks and E1 decode `z` to an observation for observation-conditioned executors. [Method](latent-subgoal-research.md#method) |
+| High-level planner | Current latent state, terminal goal and budget produce an option or the terminal goal | Score sampled candidates and the encoded goal with a budget-conditioned option value `Q(h, g, z, k, b)`, switch among cached candidates when one is clearly better, and sample again when the duration runs out, the value drops or the observation leaves the predicted path. |
 | Branch evaluator and experiment runner | Frozen starts, interventions, policies and random streams produce attempts and aggregate results | Collect interventional labels, enforce permissions, meter interactions and compute, and estimate paired outcomes. |
 
 The `src/worth_reaching/` package groups code by responsibility.
@@ -21,8 +23,8 @@ The `src/worth_reaching/` package groups code by responsibility.
 | `tasks/<family>/environment.py` | Adapt the simulator and its task rules, expose public observations and actions, and support evaluator-controlled resets |
 | `tasks/<family>/scripts/` | Hold task-specific setup and collection launchers and their supporting files |
 | `data/` | Represent public completion examples and masked trajectory windows, read shared OGBench archives and record experiment artifacts |
-| `models/` | Encode observations, predict masked latent positions and sample residual trajectories |
-| `models/option_value.py` | Label hindsight options from an archive and fit the budget-conditioned option value with semi-Markov expectile backups |
+| `models/` | Encode observations by reconstruction or by latent prediction with outcome supervision, predict masked latent positions and sample residual trajectories |
+| `models/option_value.py` | Label hindsight options from an archive and fit the budget-conditioned option value with semi-Markov expectile backups; online, freeze that state value as a prior and fit a posterior on the planner's own choices |
 | `models/training.py` | Configure Lightning trainers, step-indexed batches, checkpoints and logs |
 | `evaluation/` | Shared-bank selector comparison, region calibration and arms, the closed-loop goal pursuit and option-planner runs shared by Maze2D and Scene, and Scene evaluation and reachability |
 | `cli.py` | Connect configurations to training and evaluation commands |

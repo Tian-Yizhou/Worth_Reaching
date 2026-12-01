@@ -115,7 +115,10 @@ def _scene_regions(args: argparse.Namespace) -> dict[str, object]:
             batch_size=args.region_batch_size,
         ),
         latent_executor=GCIVLConfig(
-            updates=args.latent_updates, batch_size=args.latent_batch_size
+            updates=args.latent_updates,
+            batch_size=args.latent_batch_size,
+            normalize_goals=args.latent_normalize_goals,
+            success=args.latent_success,
         ),
         recall_levels=tuple(args.recall_levels),
         region_samples=args.region_samples,
@@ -150,6 +153,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         repeats=args.eval_repeats,
         workers=args.eval_workers,
         trained=args.trained,
+        offline_from=args.offline_from,
     )
 
 
@@ -307,6 +311,18 @@ def main() -> None:
     scene_regions.add_argument("--eval-workers", type=int, default=1)
     scene_regions.add_argument("--latent-updates", type=int, default=1_000_000)
     scene_regions.add_argument("--latent-batch-size", type=int, default=1024)
+    scene_regions.add_argument(
+        "--latent-normalize-goals",
+        action="store_true",
+        help="Standardize latent goals by the training encodings' statistics",
+    )
+    scene_regions.add_argument(
+        "--latent-success",
+        choices=("row", "task"),
+        default="row",
+        help="Reward the executor for reaching the goal's archive row or for the "
+        "task's success test",
+    )
     scene_regions.add_argument("--region-updates", type=int, default=3000)
     scene_regions.add_argument("--region-width", type=int, default=128)
     scene_regions.add_argument("--region-batch-size", type=int, default=64)
@@ -332,6 +348,12 @@ def main() -> None:
         "--trained",
         type=Path,
         help="Reuse the option values of an earlier scene-options run",
+    )
+    scene_options.add_argument(
+        "--offline-from",
+        type=Path,
+        help="Reuse the offline value of an earlier scene-options run and repeat "
+        "only the online correction",
     )
     scene_options.add_argument(
         "--data-dir", type=Path, default=Path("results/datasets/ogbench")

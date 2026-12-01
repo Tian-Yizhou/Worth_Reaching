@@ -18,6 +18,16 @@ cost `λ` is an input sampled during training, so one value serves every setting
 
 Several heads, each trained on a bootstrap mask of every batch, give a spread that the
 planner uses as its switching margin and to rank candidates by a quantile.
+
+The upper expectile assumes that any option the archive pursued can be pursued again
+with the same outcome. That holds for actions but not for latent options run by an
+imperfect executor, so `V` is the demonstrator's value: a prior. Online correction can
+split off a posterior `V`, initialized from the prior, which is then frozen. The
+posterior is the mean of the target network's `Q` over the options the planner chose by
+value from the same state, so it is the planner's own value; random explorations and
+the archive train `Q` only. Every backup then bootstraps from the posterior, archive
+options included, whose remaining optimism is that the executor arrives where the
+demonstrator did.
 """
 
 from collections.abc import Callable
@@ -34,7 +44,7 @@ from worth_reaching.data.trajectory_windows import (
     query_offsets,
 )
 from worth_reaching.models.gcivl import layer_norm_mlp
-from worth_reaching.models.training import tensor, train_stage
+from worth_reaching.models.training import restore_weights, tensor, train_stage
 
 Reached = Callable[[np.ndarray, np.ndarray], np.ndarray]
 """Vectorized terminal success predicate on observations and goals."""
@@ -170,6 +180,9 @@ class OptionAttempts:
     durations: np.ndarray
     budgets: np.ndarray
     first: np.ndarray
+    chosen: np.ndarray
+    """Whether the planner chose the option by value, rather than by exploration or a
+    fixed rule; only these train the posterior V."""
 
     def __len__(self) -> int:
         return len(self.durations)
@@ -198,6 +211,14 @@ class OptionValue(nn.Module):
             for _ in range(config.heads)
         )
         self.q_target = deepcopy(self.q).requires_grad_(False)
+        self.v_posterior: nn.ModuleList | None = None
+
+    def split_posterior(self) -> "OptionValue":
+        """Freeze V as the prior and continue a copy of it as the posterior."""
+        if self.v_posterior is None:
+            self.v_posterior = deepcopy(self.v)
+            self.v.requires_grad_(False)
+        return self
 
     def _scalars(self, *values: Tensor, cost: Tensor) -> Tensor:
         scaled = [value[..., None] / self.max_budget for value in values]
@@ -211,10 +232,12 @@ class OptionValue(nn.Module):
         heads = self.q_target if target else self.q
         return torch.stack([head(features)[..., 0] for head in heads])
 
-    def state(self, state, goal, budget, cost):
-        """V for every head, shape (heads, batch)."""
+    def state(self, state, goal, budget, cost, *, prior=False):
+        """V for every head, shape (heads, batch): the posterior once split, unless
+        `prior`."""
         features = torch.cat((state, goal, self._scalars(budget, cost=cost)), dim=-1)
-        return torch.stack([head(features)[..., 0] for head in self.v])
+        heads = self.v if prior or self.v_posterior is None else self.v_posterior
+        return torch.stack([head(features)[..., 0] for head in heads])
 
     @torch.no_grad()
     def score(
@@ -234,6 +257,23 @@ class OptionValue(nn.Module):
                 tensor(np.broadcast_to(goal, (count, goal.size))),
                 tensor(latents),
                 tensor(durations),
+                tensor(np.full(count, budget)),
+                tensor(np.full(count, cost)),
+            )
+            .numpy()
+            .astype(np.float64)
+        )
+
+    @torch.no_grad()
+    def state_score(
+        self, states: np.ndarray, goal: np.ndarray, budget: int, cost: float
+    ) -> np.ndarray:
+        """V of each latent state toward one goal, shape (heads, states)."""
+        count = len(states)
+        return (
+            self.state(
+                tensor(states),
+                tensor(np.broadcast_to(goal, (count, goal.size))),
                 tensor(np.full(count, budget)),
                 tensor(np.full(count, cost)),
             )
@@ -275,6 +315,7 @@ class OptionBatches:
             duration,
             options.budgets[rows],
             options.first[rows],
+            np.zeros(len(rows), dtype=bool),
         ]
         if online:
             attempts = self.attempts
@@ -287,6 +328,7 @@ class OptionBatches:
                 attempts.durations,
                 attempts.budgets,
                 attempts.first,
+                attempts.chosen,
             ]
             columns = [
                 np.concatenate((column, values[picked]))
@@ -303,7 +345,7 @@ class OptionBatches:
 
 
 def option_value_loss(model: OptionValue, batch):
-    state, goal, latent, landing, duration, budget, first, cost, mask = batch
+    state, goal, latent, landing, duration, budget, first, chosen, cost, mask = batch
     config = model.config
     model.update_target()
     arrived = first <= torch.minimum(duration, budget)
@@ -320,13 +362,25 @@ def option_value_loss(model: OptionValue, batch):
         )
         anchor = model.option(state, goal, latent, duration, budget, cost, target=True)
     values = model.state(state, goal, budget, cost)
-    weight = torch.where(anchor >= values, config.expectile, 1 - config.expectile)
     q = model.option(state, goal, latent, duration, budget, cost)
+    if model.v_posterior is None:
+        weight = torch.where(anchor >= values, config.expectile, 1 - config.expectile)
+        state_error, state_mask = weight.detach().sqrt() * (anchor - values), mask
+    else:
+        # The posterior is the mean over the planner's own choices.
+        state_error, state_mask = anchor - values, mask & chosen.bool()[:, None]
     # Rows lead so that the trainer's per-row validity broadcasts over the heads.
-    return (
-        ((q - target).T, mask),
-        ((weight.detach().sqrt() * (anchor - values)).T, mask),
-    )
+    return ((q - target).T, mask), (state_error.T, state_mask)
+
+
+def restore_option_value(
+    latent_size: int, max_budget: int, config: OptionValueConfig, values: dict
+) -> OptionValue:
+    """Restore saved weights, with the posterior V if they hold one."""
+    model = OptionValue(latent_size, max_budget, config)
+    if any(name.startswith("v_posterior.") for name in values):
+        model.split_posterior()
+    return restore_weights(model, values)
 
 
 @torch.no_grad()

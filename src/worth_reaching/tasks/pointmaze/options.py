@@ -51,9 +51,9 @@ from worth_reaching.evaluation.options import (
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.option_value import (
     NEVER,
-    OptionValue,
     fit_option_value,
     label_options,
+    restore_option_value,
     value_range,
 )
 from worth_reaching.models.training import (
@@ -76,9 +76,9 @@ from worth_reaching.tasks.pointmaze.dataset import (
 )
 from worth_reaching.tasks.pointmaze.energy import FrozenRun
 from worth_reaching.tasks.pointmaze.environment import (
-    GOAL_RADIUS,
     SEED_BASE,
     PointMaze,
+    reached,
 )
 from worth_reaching.tasks.pointmaze.experiment import rollout, track
 from worth_reaching.tasks.pointmaze.geometry import MazeGeometry
@@ -118,9 +118,7 @@ class MazeOptionConfig(OptionRunConfig):
         }
 
 
-def reached(states: np.ndarray, goals: np.ndarray) -> np.ndarray:
-    """PointMaze's sparse success predicate on public positions."""
-    return np.linalg.norm(states[..., :2] - goals[..., :2], axis=-1) <= GOAL_RADIUS
+TRAINED_PARTS = ("executor", "value")
 
 
 def arms(config: MazeOptionConfig) -> dict[str, Arm]:
@@ -161,6 +159,7 @@ def _train(frozen, train, latents, options, limit, config, out, fingerprint):
         seed=seed,
         out=out / "checkpoints" / "executor",
         goal_features=latents,
+        reached=reached if config.executor.success == "task" else None,
     )
     value = fit_option_value(
         options,
@@ -177,7 +176,13 @@ def _load(trained: Path, frozen: FrozenRun, limit: int, config: MazeOptionConfig
     manifest = json.loads((trained / "manifest.json").read_text())
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"Expected a pointmaze-options run in {trained}")
-    if manifest["recipe"] != config.recipe:
+    # Evaluation depends on the executor and value only, not on how they were
+    # collected; the manifest keeps the earlier run's full recipe.
+    saved = manifest["recipe"]
+    # Runs before goal normalization existed fed raw goals to the executor.
+    legacy = {"normalize_goals": False, "success": "row"}
+    saved = saved | {"executor": legacy | saved["executor"]}
+    if any(saved[part] != config.recipe[part] for part in TRAINED_PARTS):
         raise ValueError(f"The executor or value recipe differs from {trained}")
     if manifest["source_weights_sha256"] != frozen.weights_sha256:
         raise ValueError(f"{trained} was trained on a different world model")
@@ -187,8 +192,8 @@ def _load(trained: Path, frozen: FrozenRun, limit: int, config: MazeOptionConfig
     restore_weights(executor, values["executor"])
     restored = {}
     for name in (OFFLINE, ONLINE):
-        restored[name] = restore_weights(
-            OptionValue(latent_size, limit, config.value), values[name]
+        restored[name] = restore_option_value(
+            latent_size, limit, config.value, values[name]
         )
     return executor, restored, manifest.get("rounds", [])
 
@@ -317,13 +322,13 @@ def _correct(
 ):
     """Collect the executor's attempts on training resets and correct the value."""
     episodes = config.online.episodes
-    arm_configs = {"collect": (ONLINE, replace(config.collection, surprise=surprise))}
+    arm_configs = config.collection_arms(surprise)
 
     def collect(value, index):
         seeds = range(
             TRAIN_SEED_BASE + index * episodes, TRAIN_SEED_BASE + (index + 1) * episodes
         )
-        planned = [("collect", seed) for seed in seeds]
+        planned = [(arm, seed) for seed in seeds for arm in arm_configs]
         shards = [planned[i::workers] for i in range(workers)]
         with _pool(
             len(shards),
@@ -364,7 +369,15 @@ def run(
     repeats: int,
     workers: int = 1,
     trained: Path | None = None,
+    offline_from: Path | None = None,
 ) -> dict:
+    """Train, correct and evaluate, or evaluate the executor and values of `trained`.
+
+    `offline_from` reuses the executor and offline value of an earlier run and repeats
+    only the online correction, so two corrections can start from the same prior.
+    """
+    if trained is not None and offline_from is not None:
+        raise ValueError("Reuse either the trained values or the offline value")
     frozen = FrozenRun.load(run_path)
     manifest = frozen.manifest
     limit = manifest["evaluation"]["action_limit"]
@@ -391,16 +404,20 @@ def run(
     if trained is None:
         latents = model.encode_observations(train.observations)
         options = _label(model, train, limit, config)
-        executor, offline = _train(
-            frozen,
-            train,
-            latents,
-            options,
-            limit,
-            config,
-            out,
-            hashes["main_data.hdf5"],
-        )
+        if offline_from is None:
+            executor, offline = _train(
+                frozen,
+                train,
+                latents,
+                options,
+                limit,
+                config,
+                out,
+                hashes["main_data.hdf5"],
+            )
+        else:
+            executor, earlier, _ = _load(offline_from, frozen, limit, config)
+            offline = earlier[OFFLINE]
         online, rounds = _correct(
             frozen,
             manifest["task"],
@@ -434,6 +451,8 @@ def run(
         weights_path = trained / WEIGHTS_FILE
         labeled = json.loads((trained / "manifest.json").read_text())["labels"]
     recipe = config.recipe
+    if trained is not None:
+        recipe = json.loads((trained / "manifest.json").read_text())["recipe"]
     config = replace(config, planner=replace(config.planner, surprise=surprise))
     arm_configs = arms(config)
     seeds = list(range(SEED_BASE[split], SEED_BASE[split] + repeats))
@@ -457,6 +476,7 @@ def run(
             "source_run": str(frozen.directory),
             "source_weights_sha256": frozen.weights_sha256,
             "trained_run": str(trained) if trained else None,
+            "offline_from": str(offline_from) if offline_from else None,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labeled,

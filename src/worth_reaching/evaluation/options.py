@@ -28,6 +28,7 @@ from worth_reaching.planning.options import OptionPlanner, PlannerConfig
 
 DIRECT, ORACLE, DIRECT_LATENT = "direct", "oracle", "direct_latent"
 OFFLINE, ONLINE = "offline", "online"
+COLLECT, COLLECT_GOAL = "collect", "collect_goal"
 ATTEMPTS_FILE = "executor-attempts.npz"
 
 
@@ -37,11 +38,18 @@ class OnlineConfig:
     episodes: int = 256
     """Training resets per round."""
     explore: float = 0.2
-    """Probability of pursuing a uniformly drawn candidate at a decision."""
+    """Probability of pursuing a uniformly drawn sampled candidate at a decision."""
+    goal_attempts: bool = True
+    """Also play every training reset pursuing the encoded terminal goal for the whole
+    budget without interruption, so the value learns the goal option's own outcome
+    rather than a bootstrap after an early switch."""
     updates: int = 50_000
     """Value updates per round, continuing from the previous value."""
     online_share: float = 0.5
     """Share of each batch drawn from the executor's attempts."""
+    posterior: bool = False
+    """Freeze the offline V as a prior and fit a posterior V on the planner's own
+    choices, from which every backup then bootstraps (see `models.option_value`)."""
 
     def __post_init__(self) -> None:
         if (
@@ -98,6 +106,24 @@ class OptionRunConfig:
             explore=self.online.explore,
         )
 
+    def collection_arms(self, surprise: float) -> dict[str, "Arm"]:
+        """The planner that collects attempts and, if enabled, uninterrupted goal
+        pursuit on the same training resets."""
+        result: dict[str, Arm] = {
+            COLLECT: (ONLINE, replace(self.collection, surprise=surprise))
+        }
+        if self.online.goal_attempts:
+            result[COLLECT_GOAL] = (
+                ONLINE,
+                replace(
+                    self.planner,
+                    time_cost=self.eval_costs[-1],
+                    subgoals=False,
+                    interrupt=False,
+                ),
+            )
+        return result
+
 
 Arm = tuple[str, PlannerConfig | str]
 """The value an arm plans with, and its planner settings or a bound's name."""
@@ -105,7 +131,9 @@ Arm = tuple[str, PlannerConfig | str]
 
 def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, Arm]:
     """Bounds, direct latent pursuit, both values with and without faster routes, and
-    ablations of the corrected value with faster routes."""
+    ablations of the corrected value with faster routes. The random-first and
+    commit-first arms measure the value's calibration with and without selection at
+    the first decision."""
     planner, cost = config.planner, config.eval_costs[-1]
     fast = replace(planner, time_cost=cost, proposal_budgets=config.fast_budgets)
     result: dict[str, Arm] = {bound: (ONLINE, bound) for bound in bounds}
@@ -126,6 +154,18 @@ def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, A
         replace(fast, interrupt=False),
     )
     result[f"online/fast_fixed_duration@{cost:g}"] = (ONLINE, replace(fast, slots=(0,)))
+    result[f"online/fast_random_first@{cost:g}"] = (
+        ONLINE,
+        replace(fast, explore_first=True),
+    )
+    result[f"online/fast_commit_first@{cost:g}"] = (
+        ONLINE,
+        replace(fast, commit_first=True),
+    )
+    result[f"online/fast_random_commit_first@{cost:g}"] = (
+        ONLINE,
+        replace(fast, explore_first=True, commit_first=True),
+    )
     return result
 
 
@@ -149,6 +189,8 @@ def correct(
     value = restore_weights(
         OptionValue(latents.shape[-1], limit, config.value), weights(offline)
     )
+    if online.posterior:
+        value.split_posterior()
     gathered: list[OptionAttempts] = []
     rounds = []
     for index in range(online.rounds):
@@ -181,12 +223,20 @@ def correct(
 
 
 def _round(index: int, rows: list[dict], attempts: OptionAttempts) -> dict:
+    """Collection statistics; success and choices are those of the planner episodes."""
+    goal_rows = [row for row in rows if row["arm"] == COLLECT_GOAL]
+    environment_steps = sum(row["steps"] for row in rows)
+    episodes = len(rows)
+    rows = [row for row in rows if row["arm"] != COLLECT_GOAL]
     successes = [row["first_success_step"] for row in rows if row["success"]]
     decisions = sum(row["decisions"] for row in rows)
     return {
         "round": index,
-        "episodes": len(rows),
-        "environment_steps": sum(row["steps"] for row in rows),
+        "episodes": episodes,
+        "environment_steps": environment_steps,
+        "goal_pursuit_success": float(np.mean([row["success"] for row in goal_rows]))
+        if goal_rows
+        else None,
         "success": float(np.mean([row["success"] for row in rows])),
         "mean_first_success_step": float(np.mean(successes)) if successes else None,
         "goal_choice_share": sum(row["goal_choices"] for row in rows) / decisions
@@ -194,6 +244,7 @@ def _round(index: int, rows: list[dict], attempts: OptionAttempts) -> dict:
         else None,
         "attempts": len(attempts),
         "attempt_arrival_share": float(np.mean(attempts.first < NEVER)),
+        "attempt_by_value_share": float(np.mean(attempts.chosen)),
     }
 
 
@@ -210,7 +261,9 @@ def settings(args: argparse.Namespace) -> dict:
             rounds=args.online_rounds,
             episodes=args.online_episodes,
             explore=args.explore,
+            goal_attempts=args.goal_attempts,
             updates=args.online_updates,
+            posterior=args.posterior,
         ),
         "planner": PlannerConfig(
             samples=args.samples, risk=args.risk, margin=args.margin
@@ -251,6 +304,9 @@ def record(arm: str, seed: int, task, policy, success: bool, steps: int, first):
             if (gaps := [d for d in before if d["goal_value"] is not None])
             else None,
             "first_decision": decisions[0] if decisions else None,
+            "decision_log": decisions,
+            "switch_log": policy.log.switch_log,
+            "commit_end": policy.log.commit_end,
         }
     return row
 
@@ -263,18 +319,26 @@ def attempts(
     `trajectory[t]` is the observation after `t` actions and `first` the action count at
     the first success. An option started at step `s` and replaced at step `e` covers
     observations `s + 1` to `e`; the one that contains the success stops there.
+
+    An interrupted option is the option with the duration it ran. The option that
+    reached the goal keeps the duration it was commanded: "pursue `z` for at most `k`"
+    succeeded after `d ≤ k` actions. Recording `d` instead would teach the value that an
+    option commanded for the whole budget always fails, since only failures run that
+    long.
     """
     pursued = policy.log.pursued
     if not pursued:
         return None
-    starts = np.array([step for step, _ in pursued])
+    starts = np.array([entry[0] for entry in pursued])
+    commanded = np.array([entry[2] for entry in pursued])
+    by_value = np.array([entry[3] for entry in pursued], dtype=bool)
     stop = NEVER if first is None else first
     ends = np.minimum(np.append(starts[1:], len(trajectory) - 1), stop)
     keep = np.flatnonzero((starts < stop) & (ends > starts))
     if not len(keep):
         return None
-    starts, ends = starts[keep], ends[keep]
-    latents = np.stack([latent for _, latent in pursued])[keep]
+    starts, ends, commanded = starts[keep], ends[keep], commanded[keep]
+    latents = np.stack([entry[1] for entry in pursued])[keep]
     encode = policy.completion.encode_observations
     arrived = (starts < stop) & (stop <= ends)
     return OptionAttempts(
@@ -282,9 +346,12 @@ def attempts(
         np.repeat(encode(goal[None]), len(starts), axis=0),
         latents.astype(np.float32),
         encode(trajectory[ends]),
-        (ends - starts).astype(np.int32),
+        np.where(arrived, np.maximum(commanded, stop - starts), ends - starts).astype(
+            np.int32
+        ),
         (limit - starts).astype(np.int32),
         np.where(arrived, stop - starts, NEVER).astype(np.int32),
+        by_value[keep],
     )
 
 
