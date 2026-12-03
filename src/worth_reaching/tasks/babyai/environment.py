@@ -10,6 +10,7 @@ that moment; the planner sees only that observation, never the bot's route. The
 mission text is not given to the planner.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass
 
 import gymnasium as gym
@@ -118,6 +119,13 @@ class GoalTask:
     def reset(self, seed: int) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
         goal, _ = self.env.goal(seed)
         return self.env.reset(seed), goal
+
+    def snapshot(self):
+        """Training-time branching: a copy of the whole episode state."""
+        return deepcopy(self.env)
+
+    def restore(self, snapshot) -> None:
+        self.env = deepcopy(snapshot)
 
     def step(self, action: NDArray) -> GoalStep:
         step = self.env.step(int(np.argmax(action)))

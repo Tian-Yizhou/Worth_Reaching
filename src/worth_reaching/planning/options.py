@@ -249,7 +249,7 @@ class OptionPlanner:
         }
 
     def _score(self, state, target, options: list[Option], remaining: int):
-        return self.value.score(
+        heads = self.value.score(
             state,
             target,
             np.stack([option.latent for option in options]),
@@ -259,6 +259,13 @@ class OptionPlanner:
             remaining,
             self.config.time_cost,
         )
+        goals = [i for i, option in enumerate(options) if option.goal]
+        if goals and getattr(self.value, "g", None) is not None:
+            # A value with a goal head ranks the terminal goal by its own outcomes.
+            heads[:, goals] = self.value.goal_score(
+                state, target, remaining, self.config.time_cost
+            )[:, None]
+        return heads
 
     def _decide(self, observation, goal, state, target, remaining, trigger):
         config, options = self.config, []

@@ -71,6 +71,7 @@ A text version of the method figure. Two backbones share the same stages, interf
    - Learned by semi-Markov backups, clipped to the returns still possible.
    - **Offline:** on hindsight options from the archive. `V` is an upper expectile, a prior from the demonstrator.
    - **Online:** on the executor's own attempts. A separate posterior `V`, fitted on the planner's value-chosen attempts, bootstraps every backup.
+   - **Goal head `G` (`--goal-head`):** `G(z_t, z_g, b, λ)` values pursuing the goal uninterrupted for the rest of the budget and ranks the goal candidate in place of `Q`. Its targets are outcomes only: archive goal options shown to their outcome offline; goal trials online, from uninterrupted goal pursuit and from states restored during training (`--trial-share`). A subgoal's backup continues with `max(V, G)` at its landing, so a subgoal that makes the goal reachable gains the goal's value (`--continuation` selects `V` or `G` alone instead).
    - Four heads give a spread across estimates.
 5. **Executor `π` (latent-goal GCIVL).** Goal-conditioned implicit V-learning on raw observations, with frozen latent goals `E(s_goal)`. Value goals mix the current state, a later state of the same trajectory and a random state; the actor learns by advantage-weighted regression. A goal counts as reached when the task's success test holds between the state and the goal's observation (`success = "task"`). Goals are standardized before the networks (`normalize_goals`). It pursues any latent, sampled or `z_g`.
 
@@ -85,7 +86,7 @@ Each stage is trained on the frozen outputs of the stages before it:
 | 3 | `F` | residuals of `P`, frozen `E` |
 | 4 | `π` | archive, goals = frozen `E` of archive states |
 | 5 | `Q`, prior `V` | hindsight options from the archive |
-| 6 | `Q`, posterior `V` | executor attempts on training resets, mixed with stage 5 options |
+| 6 | `Q`, posterior `V`, `G` | executor attempts on training resets, mixed with stage 5 options; `G` on goal trials only |
 
 ## Planning loop
 

@@ -1,5 +1,6 @@
 """Craftax-Classic symbolic observations and iron-pickaxe terminal tasks."""
 
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -188,6 +189,15 @@ class GoalTask:
             0,
         )
         return np.asarray(self.episode.observation, np.float32), goal
+
+    def snapshot(self):
+        """Training-time branching: the immutable native state and the step index,
+        which fixes the transition stream from there."""
+        return copy(self.episode), self.index
+
+    def restore(self, snapshot) -> None:
+        episode, self.index = snapshot
+        self.episode = copy(episode)
 
     def step(self, action: NDArray) -> GoalStep:
         step = self.episode.step(

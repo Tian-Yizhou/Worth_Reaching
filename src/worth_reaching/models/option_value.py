@@ -28,6 +28,20 @@ value from the same state, so it is the planner's own value; random explorations
 the archive train `Q` only. Every backup then bootstraps from the posterior, archive
 options included, whose remaining optimism is that the executor arrives where the
 demonstrator did.
+
+With `goal_head`, the terminal goal has its own value `G(s, g, b, λ)`: the return of
+pursuing the encoded goal uninterrupted for the whole remaining budget, `1 − λd` if the
+goal is first reached after `d` actions and `−λb` otherwise. Its targets are outcomes,
+never bootstraps. Offline they come from the archive's goal options that the archive
+shows to the end (the demonstrator's outcome, a prior); online only from goal trials,
+in which the executor itself pursued the goal from a state it reached, at a reset or
+at a state restored during training. A subgoal's backup continues with
+`max(V, G)` at its landing (`continuation = "max"`): once there, the planner can always
+pursue the goal, so a subgoal that makes the goal reachable gains the goal's value.
+`"v"` continues with `V` alone and `"goal"` with `G` alone, the return of pursuing the
+goal straight from the landing, which outcomes ground but which values no second
+subgoal. The planner ranks the goal
+candidate by `G`.
 """
 
 from collections.abc import Callable
@@ -50,6 +64,9 @@ Reached = Callable[[np.ndarray, np.ndarray], np.ndarray]
 """Vectorized terminal success predicate on observations and goals."""
 
 NEVER = np.iinfo(np.int32).max
+CONTINUATIONS = ("max", "v", "goal")
+# Value settings added later, as earlier runs had them, to compare saved recipes.
+LEGACY_VALUE = {"slots": 0, "pool_width": 64, "goal_head": False, "continuation": "max"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +93,11 @@ class OptionValueConfig:
     """Pool slot-structured latents (state, goal, candidate) by attention before each
     head's MLP; 0 feeds them flat."""
     pool_width: int = 64
+    goal_head: bool = False
+    """Value the terminal goal with its own head G, fitted on outcomes only."""
+    continuation: str = "max"
+    """With the goal head, what a subgoal's backup continues with at its landing:
+    "max" for max(V, G), "v" for V, "goal" for G."""
 
     def __post_init__(self) -> None:
         if (
@@ -89,10 +111,13 @@ class OptionValueConfig:
             or not 0 <= self.goal_option_share < 1
             or not 0 <= self.random_goal_share < 1
             or not 0 < self.bootstrap <= 1
+            or self.continuation not in CONTINUATIONS
+            or (self.continuation != "max" and not self.goal_head)
         ):
             raise ValueError(
-                "Use positive sizes, at least two heads, rates in (0, 1) and "
-                "non-negative time costs"
+                "Use positive sizes, at least two heads, rates in (0, 1), "
+                "non-negative time costs and a continuation other than max only "
+                "with the goal head"
             )
 
 
@@ -201,6 +226,58 @@ class OptionAttempts:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GoalTrials:
+    """Uninterrupted pursuit of the encoded goal by the executor, from a state it
+    reached, for the whole remaining budget: Monte Carlo targets for G."""
+
+    states: np.ndarray
+    goals: np.ndarray
+    budgets: np.ndarray
+    first: np.ndarray
+    """Actions until the goal was first reached, or NEVER within the budget."""
+
+    def __len__(self) -> int:
+        return len(self.budgets)
+
+    @classmethod
+    def concatenate(cls, parts: list["GoalTrials"]) -> "GoalTrials":
+        return cls(
+            *(
+                np.concatenate([getattr(part, name) for part in parts])
+                for name in cls.__slots__
+            )
+        )
+
+
+def goal_trials(
+    encode: Callable[[np.ndarray], np.ndarray],
+    trajectory: np.ndarray,
+    goal: np.ndarray,
+    first: int | None,
+    budget: int,
+    stride: int,
+) -> GoalTrials:
+    """Every `stride`-th state of one uninterrupted goal pursuit, each a trial of its
+    own: the executor acts on the state and the goal latent only, so the rest of the
+    pursuit from step `t` is a pursuit started there with `budget − t` actions left.
+
+    `trajectory[t]` is the observation after `t` actions and `first` the action count at
+    the first success; states at or after the success are left out.
+    """
+    stop = len(trajectory) - 1 if first is None else first
+    steps = np.arange(0, max(stop, 1), stride)
+    steps = steps[steps < budget]
+    return GoalTrials(
+        encode(trajectory[steps]),
+        np.repeat(encode(goal[None]), len(steps), axis=0),
+        (budget - steps).astype(np.int32),
+        (np.full(len(steps), NEVER) if first is None else first - steps).astype(
+            np.int32
+        ),
+    )
+
+
 class LatentHead(nn.Module):
     """An MLP on `count` latents and some scalars, with the latents optionally pooled
     from their slots first."""
@@ -240,6 +317,11 @@ class OptionValue(nn.Module):
         )
         self.q_target = deepcopy(self.q).requires_grad_(False)
         self.v_posterior: nn.ModuleList | None = None
+        self.g: nn.ModuleList | None = None
+        if config.goal_head:
+            self.g = nn.ModuleList(
+                LatentHead(latent_size, 2, 2, config) for _ in range(config.heads)
+            )
 
     def split_posterior(self) -> "OptionValue":
         """Freeze V as the prior and continue a copy of it as the posterior."""
@@ -266,6 +348,38 @@ class OptionValue(nn.Module):
         features = torch.cat((state, goal, self._scalars(budget, cost=cost)), dim=-1)
         heads = self.v if prior or self.v_posterior is None else self.v_posterior
         return torch.stack([head(features)[..., 0] for head in heads])
+
+    def goal(self, state, goal, budget, cost):
+        """G for every head, shape (heads, batch)."""
+        features = torch.cat((state, goal, self._scalars(budget, cost=cost)), dim=-1)
+        return torch.stack([head(features)[..., 0] for head in self.g])
+
+    def continuation(self, state, goal, budget, cost):
+        """What the planner can still expect after landing: V, G or max(V, G)."""
+        mode = self.config.continuation if self.g is not None else "v"
+        if mode == "goal":
+            return self.goal(state, goal, budget, cost)
+        following = self.state(state, goal, budget, cost)
+        if mode == "max":
+            following = torch.maximum(following, self.goal(state, goal, budget, cost))
+        return following
+
+    @torch.no_grad()
+    def goal_score(
+        self, state: np.ndarray, goal: np.ndarray, budget: int, cost: float
+    ) -> np.ndarray:
+        """G of pursuing the goal from one state for the remaining budget, shape
+        (heads,)."""
+        return (
+            self.goal(
+                tensor(state[None]),
+                tensor(goal[None]),
+                tensor(np.full(1, budget)),
+                tensor(np.full(1, cost)),
+            )[:, 0]
+            .numpy()
+            .astype(np.float64)
+        )
 
     @torch.no_grad()
     def score(
@@ -327,6 +441,45 @@ class OptionBatches:
     attempts: OptionAttempts | None = None
     online_share: float = 0.0
     """Share of each batch drawn from the executor's attempts."""
+    trials: GoalTrials | None = None
+    """Goal trials; when given, they alone fit G."""
+
+    def _goal_rows(self, rng, size: int) -> list[np.ndarray]:
+        """Rows that fit G: goal trials, or else the archive goal options that run to
+        their outcome (reached, or the whole budget shown)."""
+        if self.trials is not None and len(self.trials):
+            trials = self.trials
+            picked = rng.integers(len(trials), size=size)
+            return [
+                trials.states[picked],
+                trials.goals[picked],
+                trials.budgets[picked],
+                trials.first[picked],
+                np.ones(size, dtype=bool),
+            ]
+        options = self.options
+        whole = (options.targets == options.goals) & (
+            (options.durations >= options.budgets)
+            | (options.first <= options.durations)
+        )
+        rows = np.flatnonzero(whole)
+        if not len(rows):
+            empty = np.zeros(size, dtype=np.int64)
+            return [
+                self.latents[empty],
+                self.latents[empty],
+                np.ones(size, dtype=np.int32),
+                np.full(size, NEVER, dtype=np.int32),
+                np.zeros(size, dtype=bool),
+            ]
+        rows = rows[rng.integers(len(rows), size=size)]
+        return [
+            self.latents[options.starts[rows]],
+            self.latents[options.goals[rows]],
+            options.budgets[rows],
+            options.first[rows],
+            np.ones(size, dtype=bool),
+        ]
 
     def __call__(self, step: int):
         rng = np.random.default_rng([*self.seed, step])
@@ -365,6 +518,8 @@ class OptionBatches:
         costs = np.asarray(config.time_costs, dtype=np.float32)
         cost = costs[rng.integers(len(costs), size=size)]
         mask = rng.random((size, config.heads)) < config.bootstrap
+        if config.goal_head:
+            columns += self._goal_rows(rng, size)
         return (
             *(tensor(np.asarray(column)) for column in columns),
             tensor(cost),
@@ -373,14 +528,15 @@ class OptionBatches:
 
 
 def option_value_loss(model: OptionValue, batch):
-    state, goal, latent, landing, duration, budget, first, chosen, cost, mask = batch
+    state, goal, latent, landing, duration, budget, first, chosen = batch[:8]
+    cost, mask = batch[-2:]
     config = model.config
     model.update_target()
     arrived = first <= torch.minimum(duration, budget)
     expired = budget <= duration
     with torch.no_grad():
         left = (budget - duration).clamp_min(0)
-        following = model.state(landing, goal, left, cost)
+        following = model.continuation(landing, goal, left, cost)
         # The goal is reached at least one action after landing, or the budget runs out.
         following = torch.minimum(torch.maximum(following, -cost * left), 1 - cost)
         target = torch.where(
@@ -398,7 +554,18 @@ def option_value_loss(model: OptionValue, batch):
         # The posterior is the mean over the planner's own choices.
         state_error, state_mask = anchor - values, mask & chosen.bool()[:, None]
     # Rows lead so that the trainer's per-row validity broadcasts over the heads.
-    return ((q - target).T, mask), (state_error.T, state_mask)
+    terms = ((q - target).T, mask), (state_error.T, state_mask)
+    if model.g is None:
+        return terms
+    goal_state, goal_goal, goal_budget, goal_first, goal_valid = batch[8:13]
+    reached = goal_first <= goal_budget
+    outcome = torch.where(
+        reached,
+        1 - cost * goal_first.clamp_max(model.max_budget),
+        -cost * goal_budget,
+    )
+    g = model.goal(goal_state, goal_goal, goal_budget, cost)
+    return (*terms, ((g - outcome).T, mask & goal_valid.bool()[:, None]))
 
 
 def restore_option_value(
@@ -435,12 +602,21 @@ def value_range(
     def summary(values):
         return np.quantile(values.numpy(), quantiles).round(4).tolist()
 
-    return {
+    result = {
         "quantiles": list(quantiles),
         "all": summary(q),
         "goal_options": summary(q[goal_rows]),
         "subgoal_options": summary(q[~goal_rows]),
     }
+    if model.g is not None and bool(goal_rows.any()):
+        g = model.goal(
+            state[goal_rows],
+            goal[goal_rows],
+            budget[goal_rows],
+            torch.full((int(goal_rows.sum()),), cost),
+        ).mean(0)
+        result["goal_head"] = summary(g)
+    return result
 
 
 def fit_option_value(
@@ -455,14 +631,18 @@ def fit_option_value(
     online_share: float = 0.0,
     model: OptionValue | None = None,
     updates: int | None = None,
+    trials: GoalTrials | None = None,
 ) -> OptionValue:
-    """Fit from hindsight options, or continue `model` with the executor's attempts."""
+    """Fit from hindsight options, or continue `model` with the executor's attempts
+    and goal trials."""
     torch.manual_seed(seed)
     if model is None:
         model = OptionValue(latents.shape[-1], max_budget, config)
     return train_stage(
         model.train(),
-        OptionBatches(options, latents, config, (seed, 950), attempts, online_share),
+        OptionBatches(
+            options, latents, config, (seed, 950), attempts, online_share, trials
+        ),
         option_value_loss,
         steps=config.updates if updates is None else updates,
         learning_rate=config.learning_rate,

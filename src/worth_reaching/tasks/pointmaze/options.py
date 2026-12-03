@@ -50,6 +50,7 @@ from worth_reaching.evaluation.options import (
 )
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.option_value import (
+    LEGACY_VALUE,
     NEVER,
     fit_option_value,
     label_options,
@@ -181,7 +182,10 @@ def _load(trained: Path, frozen: FrozenRun, limit: int, config: MazeOptionConfig
     saved = manifest["recipe"]
     # Runs before goal normalization existed fed raw goals to the executor.
     legacy = {"normalize_goals": False, "success": "row"}
-    saved = saved | {"executor": legacy | saved["executor"]}
+    saved = saved | {
+        "executor": legacy | saved["executor"],
+        "value": LEGACY_VALUE | saved["value"],
+    }
     if any(saved[part] != config.recipe[part] for part in TRAINED_PARTS):
         raise ValueError(f"The executor or value recipe differs from {trained}")
     if manifest["source_weights_sha256"] != frozen.weights_sha256:
@@ -342,9 +346,11 @@ def _correct(
             limit,
         ) as pool:
             results = list(pool.map(partial(_play, collect=True), shards))
+        # Maze2D has no restored trials yet; the goal head would see none.
         return (
             [row for shard, _ in results for row in shard],
             [attempt for _, shard in results for attempt in shard],
+            [],
         )
 
     return shared.correct(

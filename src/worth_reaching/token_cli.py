@@ -64,6 +64,7 @@ def _token_options(args: argparse.Namespace) -> dict[str, object]:
         repeats=args.eval_repeats,
         workers=args.eval_workers,
         world_model=args.world_model,
+        reuse_executor=args.reuse_executor,
         archive_path=args.archive,
     )
 
@@ -79,6 +80,12 @@ def register_commands(commands) -> None:
         "--world-model",
         type=Path,
         help="Reuse E, P and F from an earlier token-options run",
+    )
+    parser.add_argument(
+        "--reuse-executor",
+        action="store_true",
+        help="With --world-model, also reuse that run's executor (same recipe), so "
+        "only the values change",
     )
     parser.add_argument(
         "--archive", type=Path, help="Use this archive instead of the task's default"

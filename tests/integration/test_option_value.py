@@ -384,6 +384,7 @@ def test_posterior_value_bootstraps_every_backup_and_fits_only_value_choices(tmp
                 }
             ],
             [collected],
+            [],
         ),
         offline,
         options,
@@ -404,3 +405,154 @@ def test_posterior_value_bootstraps_every_backup_and_fits_only_value_choices(tmp
     )
     restored = restore_option_value(2, 20, config, saved)
     assert restored.v_posterior is not None
+
+
+def test_goal_head_fits_outcomes_and_subgoals_continue_with_the_better_of_v_and_g():
+    from dataclasses import replace
+
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from worth_reaching.models.option_value import (
+        NEVER,
+        GoalTrials,
+        HindsightOptions,
+        OptionBatches,
+        OptionValue,
+        OptionValueConfig,
+        option_value_loss,
+    )
+
+    config = OptionValueConfig(width=8, depth=1, heads=2, goal_head=True)
+    model = OptionValue(2, 20, config)
+    latent = torch.zeros(3, 2)
+    duration, budget = torch.tensor([5, 5, 5]), torch.tensor([20, 20, 20])
+    first, cost = torch.full((3,), NEVER), torch.full((3,), 0.01)
+    mask = torch.ones(3, 2, dtype=torch.bool)
+    model.state = lambda *_: torch.full((2, 3), 0.2)
+    model.goal = lambda state, *_: torch.full((2, len(state)), 0.5)
+    goal_budget = torch.tensor([10, 10, 10])
+    goal_first = torch.tensor([4, NEVER, 2])
+    valid = torch.tensor([True, True, False])
+    (q_error, _), _, (g_error, g_mask) = option_value_loss(
+        model,
+        (latent, latent, latent, latent, duration, budget, first, torch.zeros(3))
+        + (latent, latent, goal_budget, goal_first, valid, cost, mask),
+    )
+    q = model.option(latent, latent, latent, duration, budget, cost).T
+    # The subgoal continues with max(V, G) = 0.5 after its 5 actions.
+    assert torch.allclose(q - q_error, torch.tensor(-0.05 + 0.5), atol=1e-5)
+    # The ablations continue with V alone or with G alone, here above V.
+    for continuation, v, following in (("v", 0.2, 0.2), ("goal", 0.7, 0.5)):
+        model.config = replace(config, continuation=continuation)
+        model.state = lambda *_, v=v: torch.full((2, 3), v)
+        (error, _), *_ = option_value_loss(
+            model,
+            (latent, latent, latent, latent, duration, budget, first, torch.zeros(3))
+            + (latent, latent, goal_budget, goal_first, valid, cost, mask),
+        )
+        assert torch.allclose(q - error, torch.tensor(-0.05 + following), atol=1e-5)
+    model.config = config
+    with pytest.raises(ValueError):
+        OptionValueConfig(continuation="goal")
+    # G's targets are outcomes: reached after 4 actions, or the budget spent.
+    np.testing.assert_allclose((0.5 - g_error)[:2, 0].numpy(), [0.96, -0.1], atol=1e-6)
+    assert g_mask[:, 0].tolist() == [True, True, False]
+
+    # Offline, G fits only archive goal options shown to their outcome; online, only
+    # goal trials.
+    options = HindsightOptions(
+        starts=np.array([0, 1, 2]),
+        targets=np.array([5, 6, 4]),
+        durations=np.array([3, 3, 2]),
+        budgets=np.array([3, 9, 9]),
+        goals=np.array([5, 6, 7]),
+        first=np.array([NEVER, NEVER, NEVER], np.int32),
+    )
+    latents = np.arange(10, dtype=np.float32)[:, None].repeat(2, axis=1)
+    batch = OptionBatches(
+        options,
+        latents,
+        OptionValueConfig(batch_size=64, heads=2, goal_head=True),
+        (0,),
+    )(0)
+    assert set(batch[8][:, 0].tolist()) == {0.0}  # only start 0 runs its whole budget
+    trials = GoalTrials(
+        latents[[3]], latents[[8]], np.array([7], np.int32), np.array([2], np.int32)
+    )
+    batch = OptionBatches(
+        options,
+        latents,
+        OptionValueConfig(batch_size=64, heads=2, goal_head=True),
+        (0,),
+        trials=trials,
+    )(0)
+    assert set(batch[8][:, 0].tolist()) == {3.0}
+    assert set(batch[11].tolist()) == {2}
+
+
+def test_restored_trials_try_the_goal_and_commit_to_the_chosen_subgoal():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from worth_reaching.evaluation.options import Branch, restored_trials
+    from worth_reaching.models.option_value import NEVER, goal_trials
+
+    # A walk on a line: the executor steps one unit toward its latent; success at 6.
+    position = {"x": 0.0}
+
+    def restore(snapshot):
+        position["x"] = snapshot
+
+    def step(action):
+        position["x"] += action
+        observation = np.array([position["x"]], np.float32)
+        return observation, position["x"] == 6, False
+
+    def act(observation, latent):
+        return float(np.sign(latent[0] - observation[0]))
+
+    def encode(values):
+        return np.asarray(values, np.float32)
+
+    goal = np.array([6.0], np.float32)
+    branches = [
+        Branch(2, 2.0, np.array([2.0], np.float32), np.array([3.0]), 5, True),
+        Branch(4, -3.0, np.array([-3.0], np.float32), np.array([0.0]), 5, False),
+    ]
+    attempts, trials, spent = restored_trials(
+        branches, restore, step, act, encode, goal, limit=10, stride=1
+    )
+    (attempt,) = attempts
+    # The subgoal at 3 is held for its 5 actions, then the goal is tried from there.
+    assert attempt.landings[0, 0] == 3 and attempt.durations[0] == 5
+    assert attempt.first[0] == NEVER and not attempt.chosen[0]
+    budgets = [t.budgets.tolist() for t in trials]
+    firsts = [t.first.tolist() for t in trials]
+    assert budgets[0] == [8, 7, 6, 5] and firsts[0] == [4, 3, 2, 1]
+    assert budgets[1] == [3, 2, 1] and firsts[1] == [3, 2, 1]  # just enough left
+    assert budgets[2] == [6, 5, 4, 3, 2, 1] and firsts[2] == [NEVER] * 6
+    assert spent == 4 + 5 + 3 + 6
+    # A pursuit that succeeds leaves out the states from the success on.
+    suffix = goal_trials(encode, np.arange(4.0)[:, None], goal, 3, 10, 2)
+    assert suffix.budgets.tolist() == [10, 8] and suffix.first.tolist() == [3, 1]
+
+
+def test_planner_ranks_the_goal_by_the_goal_head():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from worth_reaching.planning.options import Option, OptionPlanner, PlannerConfig
+
+    value = SimpleNamespace(
+        score=lambda state, goal, latents, *_: np.zeros((2, len(latents))),
+        goal_score=lambda *_: np.array([0.4, 0.6]),
+        g=object(),
+    )
+    planner = OptionPlanner.__new__(OptionPlanner)
+    planner.value, planner.config, planner.step = value, PlannerConfig(), 0
+    options = [
+        Option(np.zeros(2, np.float32), 5, 0),
+        Option(np.ones(2, np.float32), 9, 0, goal=True),
+    ]
+    heads = planner._score(np.zeros(2), np.ones(2), options, 9)
+    np.testing.assert_array_equal(heads, [[0.0, 0.4], [0.0, 0.6]])
