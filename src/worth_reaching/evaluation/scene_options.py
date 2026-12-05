@@ -43,6 +43,7 @@ from worth_reaching.models.continuous_completion import (
 )
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig
 from worth_reaching.models.option_value import (
+    LEGACY_VALUE,
     NEVER,
     fit_option_value,
     label_options,
@@ -123,7 +124,7 @@ def _load(
         raise ValueError(f"Expected a scene-options run in {trained}")
     # Evaluation depends on the value only, not on how its attempts were collected;
     # the manifest keeps the earlier run's full recipe.
-    if manifest["recipe"]["value"] != config.recipe["value"]:
+    if LEGACY_VALUE | manifest["recipe"]["value"] != config.recipe["value"]:
         raise ValueError(f"The value recipe differs from {trained}")
     if manifest["regions_weights_sha256"] != regions_sha:
         raise ValueError(f"{trained} was trained on a different scene-regions run")
@@ -140,7 +141,9 @@ def _load(
 _WORKER: dict = {}
 
 
-def _start_worker(completion, executor, latent_executor, values, arm_configs, limit):
+def _start_worker(
+    completion, executor, latent_executor, values, arm_configs, limit, online=None
+):
     torch.set_num_threads(1)
     _WORKER.update(
         env=Manipulation(SCENE),
@@ -150,6 +153,7 @@ def _start_worker(completion, executor, latent_executor, values, arm_configs, li
         values=values,
         arms=arm_configs,
         limit=limit,
+        online=online,
     )
 
 
@@ -174,34 +178,82 @@ def _policy(arm: str, task: int, seed: int):
 
 def _play(batch: list[tuple[str, int, int]], collect: bool = False):
     env, limit = _WORKER["env"], _WORKER["limit"]
-    rows, collected = [], []
+    online = _WORKER.get("online")
+    rows, collected, trials = [], [], []
     for arm, task, seed in batch:
         start = env.capture(task, seed)
         policy = _policy(arm, task, seed)
+        keep = (
+            shared.branching(online, arm, policy.key)
+            if collect and isinstance(policy, OptionPlanner)
+            else None
+        )
         observation, trajectory = start.observation, [start.observation]
+        actions, branches = [], []
         success, step = False, 0
         for step in range(1, limit + 1):
-            observation, success, done = env.step(policy(observation, start.goal))
+            decisions = len(policy.log.decisions) if keep else 0
+            action = policy(observation, start.goal)
+            if keep and len(policy.log.decisions) > decisions and keep():
+                # Restored later by replaying the actions so far from the reset.
+                branches.append(shared.branch_point(policy, len(actions), observation))
+            observation, success, done = env.step(action)
+            actions.append(np.asarray(action, dtype=np.float32))
             trajectory.append(observation)
             if success or done:
                 break
         first = step if success else None
-        rows.append(shared.record(arm, seed, task, policy, success, step, first))
+        row = shared.record(arm, seed, task, policy, success, step, first)
         if collect:
-            attempt = shared.attempts(
-                policy, np.stack(trajectory), start.goal, first, limit
+
+            def restore(count, task=task, seed=seed, actions=actions):
+                env.capture(task, seed)
+                for action in actions[:count]:
+                    env.step(action)
+
+            more, tried, spent = shared.collect_episode(
+                arm,
+                policy,
+                np.stack(trajectory),
+                start.goal,
+                first,
+                limit,
+                online,
+                branches,
+                restore,
+                env.step,
+                _WORKER["latent_executor"].act,
             )
-            if attempt is not None:
-                collected.append(attempt)
-    return rows, collected
+            collected += more
+            trials += tried
+            row["trial_steps"] = spent
+        rows.append(row)
+    return rows, collected, trials
 
 
-def _pool(workers, completion, executor, latent_executor, values, arm_configs, limit):
+def _pool(
+    workers,
+    completion,
+    executor,
+    latent_executor,
+    values,
+    arm_configs,
+    limit,
+    online=None,
+):
     return ProcessPoolExecutor(
         workers,
         mp_context=get_context("spawn"),
         initializer=_start_worker,
-        initargs=(completion, executor, latent_executor, values, arm_configs, limit),
+        initargs=(
+            completion,
+            executor,
+            latent_executor,
+            values,
+            arm_configs,
+            limit,
+            online,
+        ),
     )
 
 
@@ -308,11 +360,13 @@ def run(
                 {ONLINE: value},
                 collection,
                 limit,
+                config.online,
             ) as pool:
                 results = list(pool.map(partial(_play, collect=True), shards))
             return (
-                [row for shard, _ in results for row in shard],
-                [attempt for _, shard in results for attempt in shard],
+                [row for shard, _, _ in results for row in shard],
+                [attempt for _, shard, _ in results for attempt in shard],
+                [trial for _, _, shard in results for trial in shard],
             )
 
         online, rounds = shared.correct(
@@ -402,7 +456,7 @@ def run(
     with _pool(
         len(shards), completion, executor, latent_executor, values, arm_configs, limit
     ) as pool:
-        rows = [row for shard, _ in pool.map(_play, shards) for row in shard]
+        rows = [row for shard, *_ in pool.map(_play, shards) for row in shard]
     rows.sort(key=lambda row: (row["task"], row["arm"], row["seed"]))
     with gzip.open(out / "attempts.jsonl.gz", "wt", encoding="utf-8") as stream:
         for row in rows:

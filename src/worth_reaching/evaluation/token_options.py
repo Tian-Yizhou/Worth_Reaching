@@ -38,7 +38,7 @@ from worth_reaching.models.continuous_completion import (
     label_outcomes,
     observation_statistics,
 )
-from worth_reaching.models.gcivl import GCIVLConfig, fit_gcivl
+from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.option_value import (
     NEVER,
     fit_option_value,
@@ -48,6 +48,7 @@ from worth_reaching.models.option_value import (
 from worth_reaching.models.training import (
     describe,
     load_weights,
+    restore_weights,
     save_weights,
     stream_seed,
     weights,
@@ -194,7 +195,7 @@ def _one_hot(executor, action_size: int):
 _WORKER: dict = {}
 
 
-def _start_worker(task_name, completion, executor, values, arm_configs):
+def _start_worker(task_name, completion, executor, values, arm_configs, online=None):
     torch.set_num_threads(1)
     task = TASKS[task_name]
     _WORKER.update(
@@ -204,25 +205,42 @@ def _start_worker(task_name, completion, executor, values, arm_configs):
         act=_one_hot(executor, task.action_size),
         values=values,
         arms=arm_configs,
+        online=online,
     )
 
 
-def rollout(env, seed: int, limit: int, policy):
+def rollout(env, seed: int, limit: int, policy, keep=None):
+    """Play one episode; with `keep`, also return the planner's decisions kept for
+    restored trials, each with the environment's state before it."""
     observation, goal = env.reset(seed)
-    trajectory, first = [observation], None
+    trajectory, first, branches = [observation], None, []
     for step in range(1, limit + 1):
-        outcome = env.step(policy(observation, goal))
+        decisions = len(policy.log.decisions) if keep else 0
+        action = policy(observation, goal)
+        if keep and len(policy.log.decisions) > decisions and keep():
+            branches.append(shared.branch_point(policy, env.snapshot(), observation))
+        outcome = env.step(action)
         observation = outcome.observation
         trajectory.append(observation)
         if outcome.success and first is None:
             first = step
         if outcome.done:
             break
+    if keep:
+        return goal, step, first, np.stack(trajectory), branches
     return goal, step, first, np.stack(trajectory)
 
 
+def _step(env):
+    def step(action):
+        outcome = env.step(action)
+        return outcome.observation, outcome.success, outcome.done
+
+    return step
+
+
 def _play(batch: list[tuple[str, int]], collect: bool = False):
-    worker, rows, collected = _WORKER, [], []
+    worker, rows, collected, trials = _WORKER, [], [], []
     limit = worker["task"].action_limit
     for arm, seed in batch:
         value, setting = worker["arms"][arm]
@@ -238,31 +256,55 @@ def _play(batch: list[tuple[str, int]], collect: bool = False):
             setting,
             action_size=worker["task"].action_size,
         )
-        goal, steps, first, trajectory = rollout(worker["env"], seed, limit, policy)
-        rows.append(
-            shared.record(arm, seed, None, policy, first is not None, steps, first)
-        )
+        online = worker.get("online")
+        keep = shared.branching(online, arm, key) if collect else None
+        env = worker["env"]
+        goal, steps, first, trajectory, *kept = rollout(env, seed, limit, policy, keep)
+        row = shared.record(arm, seed, None, policy, first is not None, steps, first)
         if collect:
-            attempt = shared.attempts(policy, trajectory, goal, first, limit)
-            if attempt is not None:
-                collected.append(attempt)
-    return rows, collected
+            more, tried, spent = shared.collect_episode(
+                arm,
+                policy,
+                trajectory,
+                goal,
+                first,
+                limit,
+                online,
+                kept[0] if kept else (),
+                env.restore,
+                _step(env),
+                worker["act"],
+            )
+            collected += more
+            trials += tried
+            row["trial_steps"] = spent
+        rows.append(row)
+    return rows, collected, trials
 
 
 def _map(
-    task_name, completion, executor, values, arm_configs, planned, workers, collect
+    task_name,
+    completion,
+    executor,
+    values,
+    arm_configs,
+    planned,
+    workers,
+    collect,
+    online=None,
 ):
     shards = [planned[index::workers] for index in range(workers)]
     with ProcessPoolExecutor(
         len(shards),
         mp_context=get_context("spawn"),
         initializer=_start_worker,
-        initargs=(task_name, completion, executor, values, arm_configs),
+        initargs=(task_name, completion, executor, values, arm_configs, online),
     ) as pool:
         results = list(pool.map(partial(_play, collect=collect), shards))
     return (
-        [row for shard, _ in results for row in shard],
-        [attempt for _, shard in results for attempt in shard],
+        [row for shard, _, _ in results for row in shard],
+        [attempt for _, shard, _ in results for attempt in shard],
+        [trial for _, _, shard in results for trial in shard],
     )
 
 
@@ -275,6 +317,7 @@ def run(
     repeats: int = 64,
     workers: int = 8,
     world_model: Path | None = None,
+    reuse_executor: bool = False,
     archive_path: Path | None = None,
 ) -> dict:
     task = TASKS[task_name]
@@ -293,12 +336,13 @@ def run(
         max_trajectories=config.max_trajectories,
     )
     train, validation = _split(archive, config.validation_episodes)
+    if reuse_executor and world_model is None:
+        raise ValueError("--reuse-executor needs --world-model")
     if world_model is None:
         model = train_world_model(task, train, validation, config, out)
     else:
-        model = LearnedCompletion.from_weights(
-            completion, load_weights(world_model / WEIGHTS_FILE)["completion"]
-        )
+        earlier = load_weights(world_model / WEIGHTS_FILE)
+        model = LearnedCompletion.from_weights(completion, earlier["completion"])
     surprise = surprise_threshold(
         model,
         _windows(validation, completion, 512, np.random.default_rng(801)),
@@ -307,15 +351,29 @@ def run(
     )
     latents = model.encode_observations(train.observations)
     seed = completion.seed
-    executor = fit_gcivl(
-        train,
-        task.action_size,
-        config.executor,
-        seed=seed,
-        out=out / "checkpoints" / "executor",
-        goal_features=latents,
-        reached=task.reached if config.executor.success == "task" else None,
-    )
+    if reuse_executor:
+        recipe = json.loads((world_model / "manifest.json").read_text())["recipe"]
+        if recipe["executor"] != json.loads(json.dumps(asdict(config.executor))):
+            raise ValueError(f"The executor recipe differs from {world_model}")
+        executor = restore_weights(
+            GCIVL(
+                task.observation_size,
+                latents.shape[-1],
+                task.action_size,
+                config.executor,
+            ),
+            earlier["executor"],
+        )
+    else:
+        executor = fit_gcivl(
+            train,
+            task.action_size,
+            config.executor,
+            seed=seed,
+            out=out / "checkpoints" / "executor",
+            goal_features=latents,
+            reached=task.reached if config.executor.success == "task" else None,
+        )
     options = label_options(
         train,
         task.reached,
@@ -351,6 +409,7 @@ def run(
             planned,
             workers,
             True,
+            config.online,
         )
 
     online, rounds = shared.correct(
@@ -387,6 +446,7 @@ def run(
             "task_spec": asdict(task),
             "archive_sha256": archive.fingerprint,
             "world_model": str(world_model) if world_model else None,
+            "reused_executor": reuse_executor,
             "recipe": {
                 "completion": json.loads(json.dumps(asdict(completion))),
                 "executor": asdict(config.executor),
@@ -408,7 +468,7 @@ def run(
         },
     )
     planned = [(arm, s) for s in seeds for arm in arm_configs]
-    rows, _ = _map(
+    rows, *_ = _map(
         task_name, model, executor, values, arm_configs, planned, workers, False
     )
     rows.sort(key=lambda row: (row["arm"], row["seed"]))

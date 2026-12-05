@@ -111,6 +111,26 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         "fitted on the planner's own choices",
     )
     parser.add_argument(
+        "--goal-head",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Value the terminal goal with its own head fitted on outcomes",
+    )
+    parser.add_argument(
+        "--continuation",
+        choices=("max", "v", "goal"),
+        default="max",
+        help="With --goal-head, what a subgoal's backup continues with at its landing: "
+        "max(V, G), V or G",
+    )
+    parser.add_argument(
+        "--trial-share",
+        type=float,
+        default=0.0,
+        help="Training only, with --goal-head: share of collecting decisions from which "
+        "the environment is restored to try the goal and the chosen subgoal",
+    )
+    parser.add_argument(
         "--fast-budgets",
         type=float,
         nargs="+",

@@ -106,3 +106,30 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["recipe"]["executor"]["discrete"] is True
     assert manifest["recipe"]["value"]["slots"] == 2
+
+    # The goal head with restored trials, reusing the world model and the executor.
+    again = tmp_path / "goal-head"
+    _run(
+        "token-options", "--task", "babyai-keycorridor", "--archive",
+        tmp_path / "train.npz", "--out", again, "--world-model", out,
+        "--reuse-executor", "--latent-size", 8, "--slots", 2,
+        "--model-width", 16, "--model-depth", 1, "--windows", 64, "--batch-size", 16,
+        "--codec-updates", 2, "--predictor-updates", 2, "--flow-updates", 2,
+        "--outcome-pairs", 64, "--max-horizon", 64, "--executor-updates", 2,
+        "--executor-batch-size", 16, "--value-updates", 2, "--value-options", 64,
+        "--value-heads", 2, "--online-rounds", 1, "--online-episodes", 1,
+        "--online-updates", 2, "--samples", 2, "--eval-repeats", 1,
+        "--eval-workers", 1, "--posterior", "--goal-head", "--trial-share", 1,
+    )  # fmt: skip
+    (round_,) = json.loads((again / "summary.json").read_text())["rounds"]
+    # Trials from the uninterrupted goal pursuit and from every collecting decision.
+    assert round_["goal_trials"] > 0 and round_["trial_environment_steps"] > 0
+    assert "goal_head" in round_["value_range"]
+    assert (again / "goal-trials.npz").exists()
+    assert not (again / "checkpoints" / "executor").exists()
+    from worth_reaching.models.training import load_weights
+
+    saved, earlier = (load_weights(run / "weights.pt") for run in (again, out))
+    for name, value in earlier["executor"].items():
+        assert (saved["executor"][name] == value).all()
+    assert any(name.startswith("g.") for name in saved["online"])

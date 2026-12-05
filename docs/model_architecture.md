@@ -1,116 +1,108 @@
 # Model Architecture
 
-A text version of the method figure. Two backbones share the same stages, interfaces and planning loop: `mlp` (flat observations, every module an MLP; the earlier runs) and `transformer` (tokenized observations, [below](#transformer-backbone)). Sizes are the Scene settings: latent size 32, width 512, a history of 4 steps, 8 query offsets, 4 value heads. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
+A text version of the method as it runs now. The current experiments use the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
 
 ## Notation
 
 | Symbol | Meaning |
 |---|---|
-| `s_t`, `a_t` | Observation and action at step `t` (Scene: 40 features, 5 actions) |
+| `s_t`, `a_t` | Observation and action at step `t` (Scene: 40 features, 5 continuous actions; BabyAI and Craftax: discrete actions) |
 | `h` | History: the last 4 observations and their incoming actions |
 | `g` | Terminal goal observation |
 | `b` | Remaining action budget |
-| `z = E(s)` | Latent state from the encoder `E`, 32 dimensions |
+| `z = E(s)` | Latent state: `S` slots of `d` (Scene 4 × 8 = 32; BabyAI 4 × 16 = 64), flattened wherever it is stored, scored or pursued |
 | `k_1 … k_8` | Query offsets, `k_i = ⌊i·b / 9⌋` |
-| `λ` | Time cost per action |
+| `λ` | Time cost per action (planner: 0.001) |
+| `π_g` | Direct pursuit: the executor pursuing `z_g` for the whole remaining budget |
 
 ## Figure
 
 ```
-                 ┌──────────────────────────── (1) Encoder E (JEPA + outcome) ───────────────────────────┐
- s_t ───────────►│ E: MLP 40 → 512 → 32                                                                  │──► z_t
- g   ───────────►│ trained by: latent prediction of E_ema(s_{t+k_i}) · variance-covariance · P(reach g | b)│──► z_g
-                 └────────────────────────────────────────────────────────────────────────────────────────┘
-                                │ frozen
-                                ▼
-                 ┌──────────── (2) Predictor P (JEPA predictor, deterministic forecast) ───────────┐
- E(h), actions, ─►│ MLP, 3 layers → 8 × 32                                                          │──► ẑ_{k_1…k_8}
- z_g, b, k_i      └─────────────────────────────────────────────────────────────────────────────────┘     (mean future)
-                                │ frozen
-                                ▼
-                 ┌──────────── (3) Residual flow F (conditional flow matching) ───────────────────┐
- noise ─────────►│ MLP velocity field, 12 Euler steps, conditioned on the context and ẑ            │──► z^(j)_{k_i} = ẑ_{k_i} + σ ⊙ r^(j)
-                 └─────────────────────────────────────────────────────────────────────────────────┘     8 samples × 8 offsets
-                                                                                                         × 3 budgets {b, b/2, b/4}
-                                                                                                         + z_g  →  193 candidates
-                                │
-                                ▼
-                 ┌──────────── (4) Option value Q, V (budget-conditioned, SMDP) ──────────────────┐
- z_t, z_g, z, k, ►│ Q(z_t, z_g, z, k, b, λ): 4 MLP heads                                           │──► choose (z*, k*)
- b, λ            │ V(z_t, z_g, b, λ): offline prior (upper expectile) · online posterior           │     maximizing Q
-                 └─────────────────────────────────────────────────────────────────────────────────┘
-                                │ (z*, k*)
-                                ▼
-                 ┌──────────── (5) Executor π (latent-goal GCIVL) ────────────────────────────────┐
- s_t, z* ───────►│ π(a | s_t, z*): actor MLP; V_π(s_t, z*): two value heads                        │──► a_t   (for up to k* steps)
-                 └─────────────────────────────────────────────────────────────────────────────────┘
-                                │ environment step
-                                └──► re-score every step: switch, sample again, or continue
+ s ─► tokenizer ─► tokens [N, F] + types + mask      (parameter-free; Scene 6 tokens, BabyAI ≤ 50, Craftax 80)
+                     │
+ ┌───────────────────▼──── (1) Encoder E: JEPA + outcome supervision ─────────────────────────────┐
+ │ Transformer (2 layers, width 128) ─► slot attention (4 queries) ─► z = 4 × 8                     │──► z_t, z_g
+ │ losses: predict E_ema(s_{t+k_i}) from context with 25% of tokens dropped · VICReg ·              │
+ │         logit P(reach g within b) = f(b) − ‖E(s) − E(g)‖ on archive segments                     │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                     │ frozen
+ ┌───────────────────▼──── (2) Predictor P: causal Transformer (3 layers) ─────────────────────────┐
+ │ [z_g, b, (z_h, a_h) × 4, query(k_1 … k_8)]                                                      │──► ẑ_{k_1…k_8} (mean forecast)
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                     │ frozen
+ ┌───────────────────▼──── (3) Residual flow F: DiT (3 layers), 12 Euler steps ───────────────────┐
+ │ one token per offset (noisy residual, ẑ_k, k); adaLN-Zero on flow time + context                │──► z^(j)_{k_i} = ẑ_{k_i} + σ ⊙ r^(j)
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                     │  8 samples × 8 offsets × 3 proposal budgets {b, b/2, b/4} = 192, + z_g = 193 candidates
+ ┌───────────────────▼──── (4) Values (4 bootstrap heads each; slot pooling, then MLP 512 × 3) ────┐
+ │ Q(z_t, z_g, z, k, b, λ)   sampled options: semi-Markov backups                                  │
+ │ V_prior(z_t, z_g, b, λ)   offline upper expectile (0.7) of Q, frozen online                      │──► argmax over 193
+ │ V_post(z_t, z_g, b, λ)    online mean of Q over the planner's value choices                      │     (z*, k*)
+ │ G(z_t, z_g, b, λ)         the goal option: outcomes of goal pursuit only (--goal-head)           │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                     │ (z*, k*)
+ ┌───────────────────▼──── (5) Executor π: latent-goal GCIVL ─────────────────────────────────────┐
+ │ π(a | s_t, z*): MLP 512 × 3 on the flat observation and the slot-pooled goal                    │──► a_t (for at most k* actions)
+ │ V_π(s_t, z*): two value heads; acts with the mean action (Scene) or the most likely action      │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                     │ environment step
+                     └──► every step: re-score, switch among cached candidates, or sample again
 ```
 
 ## Modules
 
-1. **Encoder `E` (the embedding; JEPA-style).** A one-hidden-layer MLP maps a normalized observation to a 32-dimensional latent. Training uses three losses:
-   - **Prediction (JEPA):** a predictor head predicts the latents of masked future states `E_ema(s_{t+k_i})` from the encoded context. The target encoder `E_ema` is an exponential moving average of `E`.
-   - **Variance-covariance regularizer (VICReg):** keeps the latent from collapsing.
-   - **Outcome supervision:** `logit P(reach g within b) = f(b) − ‖E(s) − E(g)‖`, labeled by the task's own success test on archive segments.
+1. **Encoder `E` (JEPA with outcome supervision).** A tokenizer turns the flat public observation into typed tokens; a 2-layer Transformer and slot attention give `S` slots of `d`. Losses:
+   - **Prediction (JEPA):** the online encoder sees the context with 25% of tokens dropped; a predictor head predicts the target encoder's latents `E_ema(s_{t+k_i})` of full future observations. `E_ema` is an exponential moving average of `E`.
+   - **VICReg:** keeps the latent from collapsing.
+   - **Outcome supervision (weight 10):** `logit P(reach g within b) = f(b) − ‖E(s) − E(g)‖`, labeled by the task's own success test on archive segments, so latent distance follows what decides success.
 
-   Latent distance therefore tracks how hard a goal is to reach, and states that the success test cannot tell apart are close together. A decoder is fitted afterwards on the frozen `E`, for diagnostics only; planning never decodes. `representation = "reconstruction"` instead trains `E` as an autoencoder, which was the earlier baseline.
-2. **Predictor `P` (the JEPA predictor).** Inputs:
-   - the encoded history, its actions and a validity mask;
-   - `z_g`;
-   - the first two observation features of the current state and of the goal;
-   - `b`;
-   - the offsets.
-
-   Output: the mean latent at each of the 8 offsets, a deterministic forecast of where the trajectory will be.
-3. **Residual flow `F` (the generative model).** Conditional flow matching on the residual between the true future latents and the forecast, scaled per dimension by `σ`, with the same inputs as `P` plus the forecast. Sampling integrates the velocity field from noise in 12 Euler steps and adds the residual to the forecast. Each sample is one possible future across all 8 offsets. Samples are candidates for intermediate goals, not commands.
-4. **Option value `Q`, `V` (the selector).** An option is "pursue latent `z` for at most `k` actions".
-   - `Q` scores options; `V` scores states.
-   - Reward: terminal success minus `λ` per action.
-   - Learned by semi-Markov backups, clipped to the returns still possible.
-   - **Offline:** on hindsight options from the archive. `V` is an upper expectile, a prior from the demonstrator.
-   - **Online:** on the executor's own attempts. A separate posterior `V`, fitted on the planner's value-chosen attempts, bootstraps every backup.
-   - Four heads give a spread across estimates.
-5. **Executor `π` (latent-goal GCIVL).** Goal-conditioned implicit V-learning on raw observations, with frozen latent goals `E(s_goal)`. Value goals mix the current state, a later state of the same trajectory and a random state; the actor learns by advantage-weighted regression. A goal counts as reached when the task's success test holds between the state and the goal's observation (`success = "task"`). Goals are standardized before the networks (`normalize_goals`). It pursues any latent, sampled or `z_g`.
+   A decoder fitted afterwards on the frozen `E` serves diagnostics only.
+2. **Predictor `P`.** A causal Transformer over the goal latent, the budget, the encoded history with its actions, and one query token per offset. It outputs the mean latent at each of the 8 offsets: a deterministic forecast.
+3. **Residual flow `F`.** A DiT with one token per offset learns, by conditional flow matching, the residual between the true future latents and the forecast, scaled per dimension by `σ`. Each sample is one possible future across all 8 offsets.
+4. **Values.** An option is "pursue latent `z` for at most `k` actions". Reward: terminal success (1) minus `λ` per action; returns are undiscounted and every bootstrap is clipped to `[−λ(b − k), 1 − λ]`. Each function has 4 heads, each trained on a bootstrap mask (0.8) of every batch; the heads' spread is the planner's switching margin.
+   - **`Q`** scores sampled options. Target: `1 − λd` if the goal is reached after `d` actions during the option, `−λb` if the budget runs out, otherwise `−λk + C(s_{t+k})`, where the continuation `C` is chosen by `--continuation`: `max(V, G)` (default), `V`, or `G`.
+   - **`V_prior`** (offline): the upper expectile (0.7) of the target `Q` over the options the archive pursued from a state. It assumes the executor repeats the demonstrator's options, so online it is frozen as a prior.
+   - **`V_post`** (online, `--posterior`): initialized from the prior, then the mean of the target `Q` over the options the planner chose by value from a state. Every backup bootstraps from it.
+   - **`G`** (`--goal-head`): the return of pursuing `z_g` uninterrupted for the rest of the budget. Targets are outcomes, never bootstraps: archive goal options followed to their end offline; online, goal trials only. The planner ranks the goal candidate by `G` instead of `Q`.
+5. **Executor `π` (latent-goal GCIVL).** Goal-conditioned implicit V-learning (expectile 0.9, discount 0.99) on raw observations with frozen latent goals `E(s_goal)`, standardized before the networks (`normalize_goals`). Value goals mix the current state (0.2), a later state of the same trajectory (0.5) and a random state (0.3). A goal counts as reached when the task's success test holds between the state and the goal's observation (`success = "task"`). The actor learns by advantage-weighted regression (`α = 10`; weighted cross-entropy for discrete actions) and acts deterministically: the mean action, or the most likely one. It pursues any latent, sampled or `z_g`. It is not updated online.
 
 ## Training order
 
-Each stage is trained on the frozen outputs of the stages before it:
+Each stage is trained on the frozen outputs of the stages before it.
 
 | Stage | Trains | Data |
 |---|---|---|
-| 1 | `E` (with `E_ema`, the prediction head and `f(b)`) | archive windows + outcome-labeled segments |
+| 1 | `E` (with `E_ema`, the prediction head and `f(b)`) | archive windows, outcome-labeled segments |
 | 2 | `P` | archive windows, frozen `E` |
 | 3 | `F` | residuals of `P`, frozen `E` |
 | 4 | `π` | archive, goals = frozen `E` of archive states |
-| 5 | `Q`, prior `V` | hindsight options from the archive |
-| 6 | `Q`, posterior `V` | executor attempts on training resets, mixed with stage 5 options |
+| 5 | `Q`, `V_prior` (and `G` offline) | 1M hindsight options from the archive: segment `s_t → s_{t+k}` pursued `E(s_{t+k})`; 25% pursue the terminal goal; 20% of goals come from another trajectory |
+| 6 | `Q`, `V_post`, `G` | 3 rounds of 256 training-reset episodes, mixed 1:1 with stage 5 options, 50k updates per round |
+
+Stage 6, online correction, collects with the planner itself:
+
+- At each decision a random sampled candidate is pursued instead of the value's choice with probability 0.2; these attempts train `Q` but not `V_post`.
+- Every training reset also gets one episode of uninterrupted goal pursuit, a goal trial.
+- With `--trial-share 0.2`, the simulator is restored, during training only, at 20% of the collecting planner's decisions: from there the executor pursues the goal, and where the value chose a subgoal, holds it for its duration and then pursues the goal. Every 8th state of a goal pursuit is a goal-trial label for `G`. Trial steps are counted apart (`trial_environment_steps`). Evaluation never restores.
+- `--reuse-executor` (tokenized tasks) and `--regions` (Scene) keep stages 1 to 4 from an earlier run, so only the values change.
 
 ## Planning loop
 
-1. At a decision, `P` and `F` propose candidates under budgets `b`, `b/2` and `b/4`. A sample at offset `k_i` is the option "pursue it for at most `k_i` actions". The goal `z_g`, pursued for all of `b`, is added: 193 options in all.
-2. `Q` scores every option under the true remaining `b`. The best `(z*, k*)` is pursued by `π`.
-3. Every step, `Q` re-scores the current option against the cached candidates and switches when another is clearly better. The planner samples again when `k*` runs out, the value drops, or `E(s_t)` leaves the predicted latent path.
+1. **Decide.** `P` and `F` propose candidates under budgets `b`, `b/2` and `b/4` (`fast`; the `options` arms use `b` only). A sample at offset `k_i` is the option "pursue it for at most `k_i` actions". The goal `z_g`, pursued for all of `b`, is added: 193 options. `Q` (mean over heads) scores every sampled option under the true remaining `b`, `G` scores the goal, and the planner pursues the argmax.
+2. **Every step,** `Q` re-scores the current option with its remaining duration together with the cached candidates (the goal by `G`):
+   - **switch** to a cached candidate that beats the current one by more than the larger of their head spreads;
+   - **decide again** (step 1) when the current option's value falls by more than its spread at selection (`value`), or its duration runs out (`duration`), or the encoded observation leaves the predicted latent path (`surprise`, off by default).
+3. The executor acts toward the current option's latent.
 
-The terminal goal competes in every comparison, so intermediate goals are used only when `Q` rates them above going straight to `g`.
+The terminal goal is one candidate in every comparison. Direct latent pursuit (`direct_latent`) is this loop with the goal as the only candidate. Its re-scoring then never changes the choice, so it pursues `z_g` for the whole budget.
 
-## Transformer backbone
+## Component count
 
-`backbone = "transformer"` (`models/transformer.py`) keeps every interface: a latent is `S` slots of `d` (Scene: 4 × 8), flattened to one vector of size `S·d` wherever it is stored, scored or pursued.
+At a decision, the choice passes through `E`, `P`, `F`, `Q` or `G`, and `π`; its training targets pass through `V_post`, which bootstraps from `Q`, and in stage 5 through `V_prior`. Of these, `G` and the executor's success labels are fitted on outcomes only. `Q`, `V_prior` and `V_post` bootstrap from one another.
 
-```
- s (flat public vector) ─► tokenizer ─► tokens [N, F] + types + mask
-                                         │ per-type linear + type/index embeddings
-                                         ▼
- (1) E: Transformer encoder (2 layers, width 128) ─► slot attention (S queries) ─► z = S × d
-       JEPA: online E sees context tokens with 25% dropped; E_ema sees full future observations
- (2) P: causal Transformer over [z_g, b, (z_h, a_h) × 4, query(k_1 … k_8)] ─► ẑ_{k_1…k_8}
- (3) F: DiT, one token per offset (noisy residual, ẑ_k, k), adaLN-Zero on flow time + context
- (4) Q, V: per head, attention pooling of each latent's slots ─► MLP (as above)
- (5) π: attention pooling of the goal's slots ─► MLP on observation and goal; categorical
-        actor (weighted cross-entropy) for discrete actions
-```
+## MLP backbone
+
+`backbone = "mlp"` replaces the tokenizer, Transformer encoder and slot pooling with a one-hidden-layer MLP (40 → 512 → 32), the causal predictor with a 3-layer MLP, and the DiT with an MLP velocity field. The MLP predictor also reads the first two observation features of the current state and of the goal (a Maze2D position). Maze2D and the earlier Scene runs use it. `representation = "reconstruction"` trains `E` as an autoencoder instead, the earlier baseline.
 
 | Tokenizer | Tokens per observation |
 |---|---|
@@ -118,4 +110,4 @@ The terminal goal competes in every comparison, so intermediate goals are used o
 | BabyAI (7×7×3 view + heading) | one per visible cell (object, color, state, position), heading: up to 50 |
 | Craftax-Classic symbolic (1345) | 63 terrain cells (blocks, mobs, position), 12 items, 4 vitals, 1 status: 80 |
 
-Tokenizers are parameter-free functions of the flat public vector, so archives, windows and attempt records keep flat observations and discrete actions are stored one-hot. The Transformer predictor reads only latents, actions, the budget and the offsets; the MLP predictor's two raw observation features (`observations[:, -1, :2]`, a Maze2D position) are not used.
+Tokenizers are parameter-free functions of the flat public vector, so archives, windows and attempt records keep flat observations, and discrete actions are stored one-hot.

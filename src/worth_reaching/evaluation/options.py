@@ -16,11 +16,13 @@ import numpy as np
 
 from worth_reaching.models.option_value import (
     NEVER,
+    GoalTrials,
     HindsightOptions,
     OptionAttempts,
     OptionValue,
     OptionValueConfig,
     fit_option_value,
+    goal_trials,
     value_range,
 )
 from worth_reaching.models.training import restore_weights, weights
@@ -30,6 +32,7 @@ DIRECT, ORACLE, DIRECT_LATENT = "direct", "oracle", "direct_latent"
 OFFLINE, ONLINE = "offline", "online"
 COLLECT, COLLECT_GOAL = "collect", "collect_goal"
 ATTEMPTS_FILE = "executor-attempts.npz"
+TRIALS_FILE = "goal-trials.npz"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,13 +53,20 @@ class OnlineConfig:
     posterior: bool = False
     """Freeze the offline V as a prior and fit a posterior V on the planner's own
     choices, from which every backup then bootstraps (see `models.option_value`)."""
+    trial_share: float = 0.0
+    """Training only, with a goal head: the share of the collecting planner's decisions
+    from which the environment is restored to try the goal uninterrupted, and, when the
+    value chose a subgoal there, to commit to that subgoal and then try the goal."""
+    trial_stride: int = 8
+    """Every `trial_stride`-th state of an uninterrupted goal pursuit is a goal trial."""
 
     def __post_init__(self) -> None:
         if (
-            min(self.episodes, self.updates) < 1
+            min(self.episodes, self.updates, self.trial_stride) < 1
             or self.rounds < 0
             or not 0 <= self.explore <= 1
             or not 0 < self.online_share <= 1
+            or not 0 <= self.trial_share <= 1
         ):
             raise ValueError(
                 "Use non-negative rounds, positive episodes and updates, and shares "
@@ -77,6 +87,8 @@ class OptionRunConfig:
     surprise_quantile: float = 0.95
 
     def __post_init__(self) -> None:
+        if self.online.trial_share > 0 and not self.value.goal_head:
+            raise ValueError("Restored trials fit the goal head: use --goal-head")
         if (
             not self.eval_costs
             or not set(self.eval_costs) <= set(self.value.time_costs)
@@ -169,8 +181,11 @@ def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, A
     return result
 
 
-Collect = Callable[[OptionValue, int], tuple[list[dict], list[OptionAttempts]]]
-"""Play one round of training resets with a value; return rows and attempts."""
+Collect = Callable[
+    [OptionValue, int], tuple[list[dict], list[OptionAttempts], list[GoalTrials]]
+]
+"""Play one round of training resets with a value; return rows, attempts and goal
+trials (each row counts its trial steps under `trial_steps`)."""
 
 
 def correct(
@@ -192,12 +207,15 @@ def correct(
     if online.posterior:
         value.split_posterior()
     gathered: list[OptionAttempts] = []
+    tried: list[GoalTrials] = []
     rounds = []
     for index in range(online.rounds):
-        rows, collected = collect(value.eval(), index)
+        rows, collected, trials = collect(value.eval(), index)
         gathered += collected
+        tried += trials
         attempts = OptionAttempts.concatenate(gathered)
-        rounds.append(_round(index, rows, attempts))
+        trials = GoalTrials.concatenate(tried) if tried else None
+        rounds.append(_round(index, rows, attempts, trials))
         value = fit_option_value(
             options,
             latents,
@@ -209,6 +227,7 @@ def correct(
             online_share=online.online_share,
             model=value,
             updates=online.updates,
+            trials=trials if config.value.goal_head else None,
         )
         rounds[-1]["value_range"] = value_range(
             value.eval(), options, latents, config.eval_costs[-1]
@@ -219,13 +238,26 @@ def correct(
             out / ATTEMPTS_FILE,
             **{name: getattr(attempts, name) for name in OptionAttempts.__slots__},
         )
+    if tried:
+        trials = GoalTrials.concatenate(tried)
+        np.savez_compressed(
+            out / TRIALS_FILE,
+            **{name: getattr(trials, name) for name in GoalTrials.__slots__},
+        )
     return value.eval(), rounds
 
 
-def _round(index: int, rows: list[dict], attempts: OptionAttempts) -> dict:
-    """Collection statistics; success and choices are those of the planner episodes."""
+def _round(
+    index: int,
+    rows: list[dict],
+    attempts: OptionAttempts,
+    trials: GoalTrials | None = None,
+) -> dict:
+    """Collection statistics; success and choices are those of the planner episodes.
+    Steps spent in restored trials are counted apart from the episodes' own."""
     goal_rows = [row for row in rows if row["arm"] == COLLECT_GOAL]
     environment_steps = sum(row["steps"] for row in rows)
+    trial_steps = sum(row.get("trial_steps", 0) for row in rows)
     episodes = len(rows)
     rows = [row for row in rows if row["arm"] != COLLECT_GOAL]
     successes = [row["first_success_step"] for row in rows if row["success"]]
@@ -245,6 +277,11 @@ def _round(index: int, rows: list[dict], attempts: OptionAttempts) -> dict:
         "attempts": len(attempts),
         "attempt_arrival_share": float(np.mean(attempts.first < NEVER)),
         "attempt_by_value_share": float(np.mean(attempts.chosen)),
+        "trial_environment_steps": trial_steps,
+        "goal_trials": len(trials) if trials is not None else 0,
+        "goal_trial_success": float(np.mean(trials.first < NEVER))
+        if trials is not None and len(trials)
+        else None,
     }
 
 
@@ -257,6 +294,8 @@ def settings(args: argparse.Namespace) -> dict:
             heads=args.value_heads,
             slots=args.value_slots,
             time_costs=tuple(args.time_costs),
+            goal_head=args.goal_head,
+            continuation=args.continuation,
         ),
         "online": OnlineConfig(
             rounds=args.online_rounds,
@@ -265,6 +304,7 @@ def settings(args: argparse.Namespace) -> dict:
             goal_attempts=args.goal_attempts,
             updates=args.online_updates,
             posterior=args.posterior,
+            trial_share=args.trial_share,
         ),
         "planner": PlannerConfig(
             samples=args.samples, risk=args.risk, margin=args.margin
@@ -354,6 +394,151 @@ def attempts(
         np.where(arrived, stop - starts, NEVER).astype(np.int32),
         by_value[keep],
     )
+
+
+Step = Callable[[np.ndarray], tuple[np.ndarray, bool, bool]]
+"""One action in the environment: (observation, success, done)."""
+
+
+def pursue(step: Step, act, observation, latent, actions: int):
+    """The executor pursues one latent for at most `actions` actions, stopping at the
+    first success or the episode's end; returns observations, success step and done."""
+    trajectory = [observation]
+    for count in range(1, actions + 1):
+        observation, success, done = step(act(observation, latent))
+        trajectory.append(observation)
+        if success:
+            return np.stack(trajectory), count, True
+        if done:
+            return np.stack(trajectory), None, True
+    return np.stack(trajectory), None, False
+
+
+@dataclass(frozen=True, slots=True)
+class Branch:
+    """A collecting planner's decision, kept to be tried again from its state."""
+
+    step: int
+    snapshot: object
+    observation: np.ndarray
+    latent: np.ndarray
+    duration: int
+    subgoal: bool
+    """The value chose a sampled subgoal here (not the goal, not exploration)."""
+
+
+def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
+    """The planner's latest decision, kept with the environment's state before it."""
+    decision = policy.log.decisions[-1]
+    option = policy.current.option
+    return Branch(
+        decision["step"],
+        snapshot,
+        observation,
+        option.latent,
+        int(option.duration),
+        not decision["goal"] and not decision["explored"],
+    )
+
+
+def restored_trials(
+    branches: list[Branch],
+    restore: Callable[[object], None],
+    step: Step,
+    act,
+    encode,
+    goal: np.ndarray,
+    limit: int,
+    stride: int,
+) -> tuple[list[OptionAttempts], list[GoalTrials], int]:
+    """From each kept decision state: pursue the goal uninterrupted for the remaining
+    budget; and, where the value chose a subgoal, commit to it for its whole duration
+    (an attempt with its real landing), then pursue the goal from the landing. Returns
+    the attempts, the goal trials and the environment steps spent."""
+    target = encode(goal[None])[0]
+    attempts, trials, spent = [], [], 0
+    for branch in branches:
+        remaining = limit - branch.step
+        restore(branch.snapshot)
+        trajectory, first, _ = pursue(step, act, branch.observation, target, remaining)
+        spent += len(trajectory) - 1
+        trials.append(goal_trials(encode, trajectory, goal, first, remaining, stride))
+        if not branch.subgoal:
+            continue
+        restore(branch.snapshot)
+        commanded = min(branch.duration, remaining)
+        trajectory, first, done = pursue(
+            step, act, branch.observation, branch.latent, commanded
+        )
+        ran = len(trajectory) - 1
+        spent += ran
+        states = encode(np.stack([branch.observation, trajectory[-1]]))
+        attempts.append(
+            OptionAttempts(
+                states[:1],
+                target[None],
+                branch.latent[None].astype(np.float32),
+                states[1:],
+                np.array([commanded if first else ran], np.int32),
+                np.array([remaining], np.int32),
+                np.array([first if first else NEVER], np.int32),
+                np.zeros(1, dtype=bool),
+            )
+        )
+        if first is None and not done and ran < remaining:
+            follow, reached, _ = pursue(
+                step, act, trajectory[-1], target, remaining - ran
+            )
+            spent += len(follow) - 1
+            trials.append(
+                goal_trials(encode, follow, goal, reached, remaining - ran, stride)
+            )
+    return attempts, trials, spent
+
+
+def branching(online: OnlineConfig | None, arm: str, key: int):
+    """Whether to keep each of an episode's decisions for restored trials: only the
+    collecting planner's, each with probability `trial_share`."""
+    share = 0.0 if online is None or arm != COLLECT else online.trial_share
+    if share <= 0:
+        return None
+    from worth_reaching.models.training import stream_seed
+
+    rng = np.random.default_rng(stream_seed(key, 7400))
+    return lambda: bool(rng.random() < share)
+
+
+def collect_episode(
+    arm: str,
+    policy,
+    trajectory: np.ndarray,
+    goal: np.ndarray,
+    first,
+    limit: int,
+    online: OnlineConfig | None,
+    branches: list[Branch] = (),
+    restore=None,
+    step: Step | None = None,
+    act=None,
+) -> tuple[list[OptionAttempts], list[GoalTrials], int]:
+    """What one training episode teaches the value: the planner's attempts, goal
+    trials along an uninterrupted goal pursuit (with a goal head), and the restored
+    trials from kept decisions. Returns them with the trial steps spent."""
+    found = attempts(policy, trajectory, goal, first, limit)
+    collected = [found] if found is not None else []
+    trials: list[GoalTrials] = []
+    stride = online.trial_stride if online is not None else 8
+    encode = policy.completion.encode_observations
+    if arm == COLLECT_GOAL and getattr(policy.value, "g", None) is not None:
+        trials.append(goal_trials(encode, trajectory, goal, first, limit, stride))
+    spent = 0
+    if branches:
+        more, tried, spent = restored_trials(
+            list(branches), restore, step, act, encode, goal, limit, stride
+        )
+        collected += more
+        trials += tried
+    return collected, trials, spent
 
 
 def _mean(values) -> float | None:

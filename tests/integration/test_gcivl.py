@@ -362,3 +362,18 @@ def test_scene_executor_cli_trains_and_scores_official_tasks(tmp_path):
         json.loads((reused / "summary.json").read_text())["arms"]
         == json.loads((posterior / "summary.json").read_text())["arms"]
     )
+
+    # The goal head with trials restored by replaying each episode's actions.
+    goal_head = tmp_path / "options-goal-head"
+    subprocess.run(
+        ["wr", "scene-options", "--regions", regions, "--out", goal_head]
+        + option_flags
+        + ["--posterior", "--goal-head", "--trial-share", "1"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (round_,) = json.loads((goal_head / "summary.json").read_text())["rounds"]
+    assert round_["goal_trials"] > 0 and round_["trial_environment_steps"] > 0
+    saved = load_weights(goal_head / "option-weights.pt")
+    assert any(name.startswith("g.") for name in saved["online"])
