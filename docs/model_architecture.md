@@ -96,6 +96,11 @@ Stage 6, online correction, collects with the planner itself:
 
 The terminal goal is one candidate in every comparison. Direct latent pursuit (`direct_latent`) is this loop with the goal as the only candidate. Its re-scoring then never changes the choice, so it pursues `z_g` for the whole budget.
 
+Two evaluation settings change this loop (the `fast_floor`, `fast_snap` and `fast_snap_floor` arms):
+
+- **`floor`:** the goal is the default. The planner leaves it, at a decision or by a switch, only if the candidate's advantage over `G`, valued by heads that took no part in choosing it, exceeds its spread across heads.
+- **`snap`:** every sampled latent is replaced by the nearest of 200,000 encoded archive states, so candidates lie on the encoding manifold.
+
 ## Component count
 
 At a decision, the choice passes through `E`, `P`, `F`, `Q` or `G`, and `π`; its training targets pass through `V_post`, which bootstraps from `Q`, and in stage 5 through `V_prior`. Of these, `G` and the executor's success labels are fitted on outcomes only. `Q`, `V_prior` and `V_post` bootstrap from one another.

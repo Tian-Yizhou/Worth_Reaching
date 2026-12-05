@@ -556,3 +556,98 @@ def test_planner_ranks_the_goal_by_the_goal_head():
     ]
     heads = planner._score(np.zeros(2), np.ones(2), options, 9)
     np.testing.assert_array_equal(heads, [[0.0, 0.4], [0.0, 0.6]])
+
+
+def test_floor_leaves_the_goal_only_on_held_out_advantage_and_snap_uses_the_bank():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from worth_reaching.planning.options import Option, OptionPlanner, PlannerConfig
+
+    class Codec:
+        def encode(self, values):
+            return values
+
+    class Completion:
+        config = type("C", (), {"history": 2})()
+        codec = Codec()
+        mean, scale = np.zeros(2, np.float32), np.ones(2, np.float32)
+
+    class Value:
+        """Head i values a candidate by its i-th latent coordinate."""
+
+        def score(self, state, goal, latents, durations, budget, cost):
+            return latents.T.astype(np.float64)
+
+    def planner(floor, candidates):
+        result = OptionPlanner(
+            Completion(),
+            Value(),
+            lambda observation, latent: np.zeros(2),
+            key=0,
+            limit=50,
+            config=PlannerConfig(floor=floor),
+            action_size=2,
+        )
+        result._propose = lambda goal, remaining: [
+            Option(np.array(latent, np.float32), 10, result.step)
+            for latent in candidates
+        ]
+        return result
+
+    goal = np.array([0.5, 0.5], np.float32)
+    # Each sampled candidate is high on one head only: the mean prefers it to the
+    # goal, but the head that did not choose it values it below the goal.
+    noisy = [[2.0, 0.0], [0.0, 2.0]]
+    greedy = planner(False, noisy)
+    greedy(np.zeros(2, np.float32), goal)
+    assert not greedy.current.option.goal
+    floored = planner(True, noisy)
+    floored(np.zeros(2, np.float32), goal)
+    assert floored.current.option.goal
+    (decision,) = floored.log.decisions
+    assert decision["detour_advantage"] == pytest.approx(-0.5)
+    # A cached candidate beats the goal by more than the heads' spread (2.0 against
+    # 0.5, spread 0.2), so the usual rule would switch; held out, its advantage is
+    # (-0.5 + 1.3) / 2 = 0.4 against a spread of 0.9, so the floor keeps the goal.
+    floored.cache.append(Option(np.array([2.2, 1.8], np.float32), 10, floored.step))
+    floored(np.zeros(2, np.float32), goal)
+    assert floored.current.option.goal and not floored.log.switches
+    unfloored = planner(False, noisy)
+    unfloored.config = PlannerConfig(subgoals=False)
+    unfloored(np.zeros(2, np.float32), goal)
+    unfloored.cache = list(floored.cache)
+    unfloored(np.zeros(2, np.float32), goal)
+    assert unfloored.log.switches == 1
+    # Both heads agree on a candidate above the goal: the floor leaves the goal.
+    agreed = planner(True, [[1.2, 1.2], [0.1, 0.1]])
+    agreed(np.zeros(2, np.float32), goal)
+    np.testing.assert_allclose(agreed.current.option.latent, [1.2, 1.2])
+    assert agreed.log.decisions[0]["detour_advantage"] == pytest.approx(0.7)
+
+    with pytest.raises(ValueError):
+        PlannerConfig(floor=True, subgoals=False)
+    with pytest.raises(ValueError):
+        OptionPlanner(
+            Completion(),
+            Value(),
+            lambda observation, latent: np.zeros(2),
+            key=0,
+            limit=50,
+            config=PlannerConfig(snap=True),
+            action_size=2,
+        )
+    bank = np.array([[0.0, 0.0], [1.0, 1.0], [5.0, 5.0]], np.float32)
+    snapping = OptionPlanner(
+        Completion(),
+        Value(),
+        lambda observation, latent: np.zeros(2),
+        key=0,
+        limit=50,
+        config=PlannerConfig(snap=True),
+        action_size=2,
+        bank=bank,
+    )
+    np.testing.assert_array_equal(
+        snapping._snap(np.array([[0.9, 1.2], [4.0, 4.0]], np.float32)),
+        [[1.0, 1.0], [5.0, 5.0]],
+    )

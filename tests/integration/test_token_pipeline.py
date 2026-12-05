@@ -1,3 +1,4 @@
+import gzip
 import json
 import subprocess
 
@@ -133,3 +134,36 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     for name, value in earlier["executor"].items():
         assert (saved["executor"][name] == value).all()
     assert any(name.startswith("g.") for name in saved["online"])
+
+    # Evaluation only: the same episodes for a selection of arms, plus the arms that
+    # keep the goal as the default and snap candidates to archive encodings.
+    replay = tmp_path / "replay"
+    arms = ["direct_latent", "online/fast@0.001", "online/fast_snap_floor@0.001"]
+    _run(
+        "token-options", "--task", "babyai-keycorridor", "--archive",
+        tmp_path / "train.npz", "--out", replay, "--trained", again,
+        "--latent-size", 8, "--slots", 2, "--model-width", 16, "--model-depth", 1,
+        "--windows", 64, "--batch-size", 16, "--codec-updates", 2,
+        "--predictor-updates", 2, "--flow-updates", 2, "--outcome-pairs", 64,
+        "--max-horizon", 64, "--executor-updates", 2, "--executor-batch-size", 16,
+        "--value-updates", 2, "--value-options", 64, "--value-heads", 2,
+        "--online-rounds", 1, "--online-episodes", 1, "--online-updates", 2,
+        "--samples", 2, "--eval-repeats", 1, "--eval-workers", 1, "--posterior",
+        "--goal-head", "--trial-share", 1, "--arms", *arms,
+    )  # fmt: skip
+    replay_manifest = json.loads((replay / "manifest.json").read_text())
+    assert list(replay_manifest["arms"]) == arms and replay_manifest["bank"] > 0
+    assert replay_manifest["trained_run"] == str(again)
+    assert not (replay / "weights.pt").exists()
+
+    def rows(run):
+        with gzip.open(run / "attempts.jsonl.gz", "rt") as stream:
+            return {
+                row["arm"]: (row["success"], row["steps"])
+                for row in map(json.loads, stream)
+            }
+
+    replayed, played = rows(replay), rows(again)
+    assert set(replayed) == set(arms)
+    for arm in arms[:2]:
+        assert replayed[arm] == played[arm]

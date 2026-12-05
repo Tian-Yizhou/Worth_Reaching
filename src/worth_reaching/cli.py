@@ -159,6 +159,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         workers=args.eval_workers,
         trained=args.trained,
         offline_from=args.offline_from,
+        arm_names=tuple(args.arms) if args.arms else None,
     )
 
 
@@ -375,6 +376,9 @@ def main() -> None:
     scene_options.add_argument("--eval-split", choices=("dev", "test"), default="dev")
     scene_options.add_argument("--eval-repeats", type=int, default=20)
     scene_options.add_argument("--eval-workers", type=int, default=1)
+    scene_options.add_argument(
+        "--arms", nargs="+", help="Evaluate only these arms, e.g. direct_latent"
+    )
     add_option_arguments(scene_options)
     scene_options.set_defaults(run=_scene_options, extra="ogbench")
     comparison = commands.add_parser(

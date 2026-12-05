@@ -15,6 +15,17 @@ than `margin` times the spread. It samples new candidates only when the current
 option's duration is spent, its value falls by more than `margin` times the spread from
 its value at selection, or the encoded observation departs from the latent path the
 chosen sample predicted.
+
+Two settings change where candidates come from and when the goal may be left:
+
+- `snap` replaces every sampled latent with the nearest encoding in a bank of archive
+  states, so candidates are states the executor was trained to reach and the value was
+  trained on, rather than samples off the encoding manifold.
+- `floor` makes the goal the default: the planner leaves it, at a decision or by a
+  switch, only for a candidate whose advantage over the goal, valued by heads that took
+  no part in choosing it, exceeds `margin` times its spread. Choosing the best of many
+  noisy values otherwise favours overrated candidates, and direct pursuit of the goal
+  should be the floor of the planner.
 """
 
 from collections import deque
@@ -61,6 +72,12 @@ class PlannerConfig:
     """Pursue the first decision's option for its whole commanded duration, without
     switching or new candidates, then plan as usual. The realized return is then that
     option's own return, which its value estimates."""
+    floor: bool = False
+    """Leave the terminal goal only for a candidate whose held-out advantage over it
+    exceeds `margin` times that advantage's spread across heads."""
+    snap: bool = False
+    """Replace each sampled latent with the nearest encoded archive state in the
+    planner's bank."""
 
     def __post_init__(self) -> None:
         if (
@@ -73,10 +90,11 @@ class PlannerConfig:
             or not self.proposal_budgets
             or not all(0 < fraction <= 1 for fraction in self.proposal_budgets)
             or not 0 <= self.explore <= 1
+            or (self.floor and not (self.subgoals and self.goal_candidate))
         ):
             raise ValueError(
-                "Use a non-negative time cost and margin, positive samples and at "
-                "least one source of candidates"
+                "Use a non-negative time cost and margin, positive samples, at "
+                "least one source of candidates, and both for the floor"
             )
 
 
@@ -132,8 +150,13 @@ class OptionPlanner:
         config: PlannerConfig,
         *,
         action_size: int,
+        bank: np.ndarray | None = None,
     ):
+        """`bank` holds encoded archive states, shape (states, latent), for `snap`."""
+        if config.snap and (bank is None or not len(bank)):
+            raise ValueError("Snapping candidates needs a bank of encoded states")
         self.completion, self.value, self.act_latent = completion, value, act_latent
+        self.bank = bank
         self.key, self.limit, self.config = key, limit, config
         self.history: deque = deque(maxlen=completion.config.history)
         self.last_action = np.zeros(action_size, dtype=np.float32)
@@ -193,8 +216,11 @@ class OptionPlanner:
         if utility[0] < self.current.value - config.margin * self.current.spread:
             return "value"
         best = int(np.argmax(utility))
-        if best and utility[best] - utility[0] > config.margin * max(
-            spread[0], spread[best]
+        if (
+            best
+            and utility[best] - utility[0]
+            > config.margin * max(spread[0], spread[best])
+            and not (config.floor and option.goal and self._detour(heads, 0)[0] is None)
         ):
             chosen = options[best]
             chosen.duration, chosen.start = self._left(chosen, remaining), self.step
@@ -279,6 +305,11 @@ class OptionPlanner:
         heads = self._score(state, target, options, remaining)
         utility = self._utility(heads)
         best = int(np.argmax(utility))
+        detour = None
+        if config.floor:
+            goal_index = len(options) - 1
+            chosen, *detour = self._detour(heads, goal_index)
+            best = goal_index if chosen is None else chosen
         greedy = best
         sources = sorted({option.source for option in options} - {-1})
         explore = config.explore_first and trigger == "start"
@@ -322,11 +353,43 @@ class OptionPlanner:
                 if sampled
                 else None,
                 "holdout_value": self._holdout(heads),
+                "detour_advantage": detour[0] if detour else None,
+                "detour_spread": detour[1] if detour else None,
             }
         )
 
     def _utility(self, heads: np.ndarray) -> np.ndarray:
         return heads.mean(axis=0) + self.config.risk * heads.std(axis=0)
+
+    def _detour(self, heads: np.ndarray, goal: int) -> tuple[int | None, float, float]:
+        """The sampled candidate worth leaving the goal for, if any, and the mean and
+        spread of its held-out advantage.
+
+        Each head in turn values the candidate the other heads rank first, against its
+        own value of the goal; held out, it carries none of the selection's bias, as
+        far as the heads' errors are independent. The goal is left only if the mean
+        advantage exceeds `margin` times its spread, for the candidate all heads rank
+        first.
+        """
+        sampled = np.delete(np.arange(heads.shape[1]), goal)
+        values = heads[:, sampled]
+        advantage = np.array(
+            [
+                values[head, int(np.argmax(self._utility(np.delete(values, head, 0))))]
+                - heads[head, goal]
+                for head in range(len(heads))
+            ]
+        )
+        mean, spread = float(advantage.mean()), float(advantage.std())
+        if mean <= self.config.margin * spread:
+            return None, mean, spread
+        return int(sampled[int(np.argmax(self._utility(values)))]), mean, spread
+
+    def _snap(self, latents: np.ndarray) -> np.ndarray:
+        """The nearest encoded archive state to each latent."""
+        bank = self.bank
+        distances = np.sum(np.square(bank), axis=1)[None] - 2 * latents @ bank.T
+        return bank[np.argmin(distances, axis=1)]
 
     def _holdout(self, heads: np.ndarray) -> float:
         """Each head's value of the candidate the other heads rank first, averaged.
@@ -371,6 +434,10 @@ class OptionPlanner:
                 for slot in slots
                 if slot < len(offsets)
             ]
+        if self.config.snap:
+            snapped = self._snap(np.stack([option.latent for option in options]))
+            for option, latent in zip(options, snapped, strict=True):
+                option.latent = latent.astype(np.float32)
         return options
 
 

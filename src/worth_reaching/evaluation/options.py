@@ -85,6 +85,8 @@ class OptionRunConfig:
     """Time costs evaluated with the full planner; collection and ablations use the
     last."""
     surprise_quantile: float = 0.95
+    bank: int = 200_000
+    """Encoded archive states the snapping arms choose from."""
 
     def __post_init__(self) -> None:
         if self.online.trial_share > 0 and not self.value.goal_head:
@@ -93,6 +95,7 @@ class OptionRunConfig:
             not self.eval_costs
             or not set(self.eval_costs) <= set(self.value.time_costs)
             or not 0 < self.surprise_quantile < 1
+            or self.bank < 1
         ):
             raise ValueError(
                 "Evaluate time costs the value was trained on, with a surprise "
@@ -141,11 +144,15 @@ Arm = tuple[str, PlannerConfig | str]
 """The value an arm plans with, and its planner settings or a bound's name."""
 
 
-def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, Arm]:
+def option_arms(
+    config: OptionRunConfig, bounds: tuple[str, ...], *, floor: bool = False
+) -> dict[str, Arm]:
     """Bounds, direct latent pursuit, both values with and without faster routes, and
     ablations of the corrected value with faster routes. The random-first and
     commit-first arms measure the value's calibration with and without selection at
-    the first decision."""
+    the first decision. With `floor`, the corrected value with faster routes also
+    plays with the goal as the default, with candidates snapped to archive encodings
+    (the task's planner needs a bank), and with both."""
     planner, cost = config.planner, config.eval_costs[-1]
     fast = replace(planner, time_cost=cost, proposal_budgets=config.fast_budgets)
     result: dict[str, Arm] = {bound: (ONLINE, bound) for bound in bounds}
@@ -178,7 +185,41 @@ def option_arms(config: OptionRunConfig, bounds: tuple[str, ...]) -> dict[str, A
         ONLINE,
         replace(fast, explore_first=True, commit_first=True),
     )
+    if floor:
+        for name, change in (
+            ("floor", {"floor": True}),
+            ("snap", {"snap": True}),
+            ("snap_floor", {"snap": True, "floor": True}),
+        ):
+            result[f"online/fast_{name}@{cost:g}"] = (ONLINE, replace(fast, **change))
     return result
+
+
+def select_arms(arms: dict[str, Arm], names: tuple[str, ...] | None) -> dict[str, Arm]:
+    """The named arms, in their usual order, or all of them.
+
+    Workers should still receive every arm: an arm's random stream depends on its
+    place among all arms, so a selection replays the same episodes."""
+    if not names:
+        return arms
+    unknown = set(names) - set(arms)
+    if unknown:
+        raise ValueError(f"Unknown arms: {', '.join(sorted(unknown))}")
+    return {name: arm for name, arm in arms.items() if name in names}
+
+
+def archive_bank(
+    encode: Callable[[np.ndarray], np.ndarray],
+    observations: np.ndarray,
+    size: int,
+    seed: int,
+) -> np.ndarray:
+    """Encodings of a fixed random subset of archive states, for snapping candidates."""
+    rng = np.random.default_rng([seed, 7400])
+    rows = rng.choice(
+        len(observations), size=min(size, len(observations)), replace=False
+    )
+    return np.ascontiguousarray(encode(observations[np.sort(rows)]), dtype=np.float32)
 
 
 Collect = Callable[
@@ -553,7 +594,8 @@ def summarize(rows: list[dict], *, bootstrap_seed: int = 20) -> dict:
     by_arm: dict[str, dict[tuple, dict]] = {}
     for row in rows:
         by_arm.setdefault(row["arm"], {})[(row["task"] or 0, row["seed"])] = row
-    starts = sorted(by_arm[DIRECT if DIRECT in by_arm else DIRECT_LATENT])
+    # Every arm plays the same starts; a selection of arms may lack both bounds.
+    starts = sorted(next(iter(by_arm.values())))
     draws = np.random.default_rng(bootstrap_seed).integers(
         len(starts), size=(2000, len(starts))
     )
