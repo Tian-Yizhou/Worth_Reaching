@@ -109,7 +109,7 @@ def load_regions(run: Path) -> tuple[LearnedCompletion, GCIVL, dict]:
 
 
 def arms(config: SceneOptionConfig) -> dict[str, shared.Arm]:
-    return option_arms(config, (shared.DIRECT,))
+    return option_arms(config, (shared.DIRECT,), floor=True)
 
 
 def _load(
@@ -142,10 +142,18 @@ _WORKER: dict = {}
 
 
 def _start_worker(
-    completion, executor, latent_executor, values, arm_configs, limit, online=None
+    completion,
+    executor,
+    latent_executor,
+    values,
+    arm_configs,
+    limit,
+    online=None,
+    bank=None,
 ):
     torch.set_num_threads(1)
     _WORKER.update(
+        bank=bank,
         env=Manipulation(SCENE),
         completion=completion,
         executor=executor,
@@ -173,6 +181,7 @@ def _policy(arm: str, task: int, seed: int):
         worker["limit"],
         setting,
         action_size=ACTION_SIZE,
+        bank=worker["bank"],
     )
 
 
@@ -240,6 +249,7 @@ def _pool(
     arm_configs,
     limit,
     online=None,
+    bank=None,
 ):
     return ProcessPoolExecutor(
         workers,
@@ -253,6 +263,7 @@ def _pool(
             arm_configs,
             limit,
             online,
+            bank,
         ),
     )
 
@@ -273,11 +284,13 @@ def run(
     workers: int = 1,
     trained: Path | None = None,
     offline_from: Path | None = None,
+    arm_names: tuple[str, ...] | None = None,
 ) -> dict:
     """Fit, correct and evaluate the values, or evaluate those of `trained`.
 
     `offline_from` reuses the offline value of an earlier run and repeats only the
-    online correction, so two corrections can start from the same prior.
+    online correction, so two corrections can start from the same prior. `arm_names`
+    evaluates only those arms.
     """
     if trained is not None and offline_from is not None:
         raise ValueError("Reuse either the trained values or the offline value")
@@ -400,7 +413,16 @@ def run(
     if trained is None:
         recipe = config.recipe
     config = replace(config, planner=replace(config.planner, surprise=surprise))
-    arm_configs = arms(config)
+    every = arms(config)
+    arm_configs = shared.select_arms(every, arm_names)
+    bank = None
+    if any(
+        not isinstance(setting, str) and setting.snap
+        for _, setting in arm_configs.values()
+    ):
+        bank = shared.archive_bank(
+            completion.encode_observations, train.observations, config.bank, model.seed
+        )
     start_seed = SCENE.seed_base + SEED_OFFSETS[split]
     seeds = list(range(start_seed, start_seed + repeats))
     write_json(
@@ -432,6 +454,7 @@ def run(
             },
             "planner": asdict(config.planner),
             "surprise_threshold": surprise,
+            "bank": None if bank is None else len(bank),
             "evaluation": {
                 "split": split,
                 "tasks": list(tasks),
@@ -454,7 +477,14 @@ def run(
     ]
     shards = _shards(planned, workers)
     with _pool(
-        len(shards), completion, executor, latent_executor, values, arm_configs, limit
+        len(shards),
+        completion,
+        executor,
+        latent_executor,
+        values,
+        every,
+        limit,
+        bank=bank,
     ) as pool:
         rows = [row for shard, *_ in pool.map(_play, shards) for row in shard]
     rows.sort(key=lambda row: (row["task"], row["arm"], row["seed"]))

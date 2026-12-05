@@ -40,9 +40,11 @@ from worth_reaching.models.continuous_completion import (
 )
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.option_value import (
+    LEGACY_VALUE,
     NEVER,
     fit_option_value,
     label_options,
+    restore_option_value,
     value_range,
 )
 from worth_reaching.models.training import (
@@ -195,10 +197,13 @@ def _one_hot(executor, action_size: int):
 _WORKER: dict = {}
 
 
-def _start_worker(task_name, completion, executor, values, arm_configs, online=None):
+def _start_worker(
+    task_name, completion, executor, values, arm_configs, online=None, bank=None
+):
     torch.set_num_threads(1)
     task = TASKS[task_name]
     _WORKER.update(
+        bank=bank,
         task=task,
         env=task.goal_task(),
         completion=completion,
@@ -255,6 +260,7 @@ def _play(batch: list[tuple[str, int]], collect: bool = False):
             limit,
             setting,
             action_size=worker["task"].action_size,
+            bank=worker["bank"],
         )
         online = worker.get("online")
         keep = shared.branching(online, arm, key) if collect else None
@@ -292,13 +298,14 @@ def _map(
     workers,
     collect,
     online=None,
+    bank=None,
 ):
     shards = [planned[index::workers] for index in range(workers)]
     with ProcessPoolExecutor(
         len(shards),
         mp_context=get_context("spawn"),
         initializer=_start_worker,
-        initargs=(task_name, completion, executor, values, arm_configs, online),
+        initargs=(task_name, completion, executor, values, arm_configs, online, bank),
     ) as pool:
         results = list(pool.map(partial(_play, collect=collect), shards))
     return (
@@ -319,7 +326,11 @@ def run(
     world_model: Path | None = None,
     reuse_executor: bool = False,
     archive_path: Path | None = None,
+    trained: Path | None = None,
+    arm_names: tuple[str, ...] | None = None,
 ) -> dict:
+    """Train every stage and evaluate, or evaluate the models and values of `trained`
+    (an earlier run with the same recipe). `arm_names` evaluates only those arms."""
     task = TASKS[task_name]
     if archive_path is not None:
         task = replace(task, archive=str(archive_path))
@@ -338,6 +349,22 @@ def run(
     train, validation = _split(archive, config.validation_episodes)
     if reuse_executor and world_model is None:
         raise ValueError("--reuse-executor needs --world-model")
+    if trained is not None and world_model is not None:
+        raise ValueError("Reuse either a trained run or a world model")
+    if trained is not None:
+        return _evaluate_trained(
+            task_name,
+            task,
+            train,
+            validation,
+            out,
+            config,
+            trained,
+            split=split,
+            repeats=repeats,
+            workers=workers,
+            arm_names=arm_names,
+        )
     if world_model is None:
         model = train_world_model(task, train, validation, config, out)
     else:
@@ -435,8 +462,138 @@ def run(
             offline.eval(), options, latents, config.eval_costs[-1]
         ),
     }
+    return _evaluate(
+        task_name,
+        task,
+        train,
+        model,
+        executor,
+        values,
+        config,
+        out,
+        surprise=surprise,
+        labels=labels,
+        rounds=rounds,
+        provenance={
+            "world_model": str(world_model) if world_model else None,
+            "reused_executor": reuse_executor,
+            "trained_run": None,
+            "recipe": _recipe(config),
+            "weights_sha256": sha256((out / WEIGHTS_FILE).read_bytes()).hexdigest(),
+        },
+        split=split,
+        repeats=repeats,
+        workers=workers,
+        arm_names=arm_names,
+    )
+
+
+def _recipe(config: TokenOptionConfig) -> dict:
+    return json.loads(
+        json.dumps(
+            {
+                "completion": asdict(config.completion),
+                "executor": asdict(config.executor),
+                **config.recipe,
+            }
+        )
+    )
+
+
+def _evaluate_trained(
+    task_name, task, train, validation, out, config, trained, **evaluation
+) -> dict:
+    """Evaluate the world model, executor and values of an earlier run."""
+    manifest = json.loads((trained / "manifest.json").read_text())
+    if manifest.get("schema") != SCHEMA or manifest["task"] != task_name:
+        raise ValueError(f"Expected a token-options run of {task_name} in {trained}")
+    saved, recipe = manifest["recipe"], _recipe(config)
+    if (
+        saved["completion"] != recipe["completion"]
+        or saved["executor"] != recipe["executor"]
+        or LEGACY_VALUE | saved["value"] != recipe["value"]
+    ):
+        raise ValueError(f"The recipe differs from {trained}")
+    if manifest["archive_sha256"] != train.fingerprint:
+        raise ValueError(f"{trained} was trained on a different archive")
+    completion = config.completion
+    earlier = load_weights(trained / WEIGHTS_FILE)
+    model = LearnedCompletion.from_weights(completion, earlier["completion"])
+    executor = restore_weights(
+        GCIVL(
+            task.observation_size,
+            completion.latent_size,
+            task.action_size,
+            config.executor,
+        ),
+        earlier["executor"],
+    )
+    values = {
+        name: restore_option_value(
+            completion.latent_size, task.action_limit, config.value, earlier[name]
+        )
+        for name in (OFFLINE, ONLINE)
+    }
+    surprise = surprise_threshold(
+        model,
+        _windows(validation, completion, 512, np.random.default_rng(801)),
+        stream_seed(completion.seed, 7200),
+        config.surprise_quantile,
+    )
+    return _evaluate(
+        task_name,
+        task,
+        train,
+        model,
+        executor,
+        values,
+        config,
+        out,
+        surprise=surprise,
+        labels=manifest["labels"],
+        rounds=manifest["rounds"],
+        provenance={
+            "world_model": manifest["world_model"],
+            "reused_executor": manifest["reused_executor"],
+            "trained_run": str(trained),
+            "recipe": saved,
+            "weights_sha256": manifest["weights_sha256"],
+        },
+        **evaluation,
+    )
+
+
+def _evaluate(
+    task_name,
+    task,
+    train,
+    model,
+    executor,
+    values,
+    config,
+    out,
+    *,
+    surprise,
+    labels,
+    rounds,
+    provenance,
+    split,
+    repeats,
+    workers,
+    arm_names,
+) -> dict:
+    """Play every arm on the evaluation resets and write the manifest and summary."""
     evaluated = replace(config, planner=replace(config.planner, surprise=surprise))
-    arm_configs = shared.option_arms(evaluated, ())
+    every = shared.option_arms(evaluated, (), floor=True)
+    arm_configs = shared.select_arms(every, arm_names)
+    bank = None
+    if any(setting.snap for _, setting in arm_configs.values()):
+        bank = shared.archive_bank(
+            model.encode_observations,
+            train.observations,
+            config.bank,
+            config.completion.seed,
+        )
     seeds = list(range(SEED_BASE[split], SEED_BASE[split] + repeats))
     write_json(
         out / "manifest.json",
@@ -444,18 +601,12 @@ def run(
             "schema": SCHEMA,
             "task": task_name,
             "task_spec": asdict(task),
-            "archive_sha256": archive.fingerprint,
-            "world_model": str(world_model) if world_model else None,
-            "reused_executor": reuse_executor,
-            "recipe": {
-                "completion": json.loads(json.dumps(asdict(completion))),
-                "executor": asdict(config.executor),
-                **config.recipe,
-            },
-            "weights_sha256": sha256((out / WEIGHTS_FILE).read_bytes()).hexdigest(),
+            "archive_sha256": train.fingerprint,
+            **provenance,
             "labels": labels,
             "rounds": rounds,
             "surprise_threshold": surprise,
+            "bank": None if bank is None else len(bank),
             "action_limit": task.action_limit,
             "split": split,
             "seeds": seeds,
@@ -469,7 +620,15 @@ def run(
     )
     planned = [(arm, s) for s in seeds for arm in arm_configs]
     rows, *_ = _map(
-        task_name, model, executor, values, arm_configs, planned, workers, False
+        task_name,
+        model,
+        executor,
+        values,
+        every,
+        planned,
+        workers,
+        False,
+        bank=bank,
     )
     rows.sort(key=lambda row: (row["arm"], row["seed"]))
     with gzip.open(out / "attempts.jsonl.gz", "wt", encoding="utf-8") as stream:

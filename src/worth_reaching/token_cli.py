@@ -66,6 +66,8 @@ def _token_options(args: argparse.Namespace) -> dict[str, object]:
         world_model=args.world_model,
         reuse_executor=args.reuse_executor,
         archive_path=args.archive,
+        trained=args.trained,
+        arm_names=tuple(args.arms) if args.arms else None,
     )
 
 
@@ -89,6 +91,15 @@ def register_commands(commands) -> None:
     )
     parser.add_argument(
         "--archive", type=Path, help="Use this archive instead of the task's default"
+    )
+    parser.add_argument(
+        "--trained",
+        type=Path,
+        help="Evaluate the world model, executor and values of an earlier "
+        "token-options run with the same recipe, without training",
+    )
+    parser.add_argument(
+        "--arms", nargs="+", help="Evaluate only these arms, e.g. direct_latent"
     )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
