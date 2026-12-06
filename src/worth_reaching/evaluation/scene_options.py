@@ -84,6 +84,26 @@ class SceneOptionConfig(OptionRunConfig):
             raise ValueError("Keep training resets below the test seeds")
 
 
+def training_starts(
+    played: list[int], online: dict, tasks: tuple[int, ...], repeats: int
+) -> list[tuple[int, int]]:
+    """The last online round's training resets of each of `tasks`, `repeats` each:
+    starts the online value was fitted on. Training resets cycle through the tasks
+    `played`, one task per seed."""
+    rounds, episodes = online["rounds"], online["episodes"]
+    if rounds < 1:
+        raise ValueError("--eval-split train needs online rounds")
+    begin = SCENE.seed_base + TRAIN_SEED_OFFSET + (rounds - 1) * episodes
+    seeds: dict[int, list[int]] = {task: [] for task in tasks}
+    for episode in range(episodes):
+        task = played[episode % len(played)]
+        if task in seeds:
+            seeds[task].append(begin + episode)
+    if any(len(found) < repeats for found in seeds.values()):
+        raise ValueError("The last round has fewer training resets of some task")
+    return [(task, seed) for task in tasks for seed in seeds[task][:repeats]]
+
+
 def load_regions(run: Path) -> tuple[LearnedCompletion, GCIVL, dict]:
     """The world model and latent-goal executor of a scene-regions run."""
     manifest = json.loads((run / "manifest.json").read_text())
@@ -423,8 +443,20 @@ def run(
         bank = shared.archive_bank(
             completion.encode_observations, train.observations, config.bank, model.seed
         )
-    start_seed = SCENE.seed_base + SEED_OFFSETS[split]
-    seeds = list(range(start_seed, start_seed + repeats))
+    if split == "train":
+        played = (
+            list(tasks)
+            if trained is None
+            else json.loads((trained / "manifest.json").read_text())["training_resets"][
+                "tasks"
+            ]
+        )
+        starts = training_starts(played, recipe["online"], tasks, repeats)
+        seeds = sorted({seed for _, seed in starts})
+    else:
+        start_seed = SCENE.seed_base + SEED_OFFSETS[split]
+        seeds = list(range(start_seed, start_seed + repeats))
+        starts = [(task, seed) for task in tasks for seed in seeds]
     write_json(
         out / "manifest.json",
         {
@@ -459,6 +491,7 @@ def run(
                 "split": split,
                 "tasks": list(tasks),
                 "seeds": seeds,
+                "starts": [list(start) for start in starts],
                 "action_limit": limit,
             },
             "arms": {
@@ -472,9 +505,7 @@ def run(
             "code_revision": code_revision(),
         },
     )
-    planned = [
-        (arm, task, seed) for task in tasks for seed in seeds for arm in arm_configs
-    ]
+    planned = [(arm, task, seed) for task, seed in starts for arm in arm_configs]
     shards = _shards(planned, workers)
     with _pool(
         len(shards),
