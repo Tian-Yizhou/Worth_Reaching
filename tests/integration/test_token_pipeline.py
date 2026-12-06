@@ -168,7 +168,8 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     for arm in arms[:2]:
         assert replayed[arm] == played[arm]
 
-    # Policy iteration: a greedy planner episode per training reset fits V.
+    # Policy iteration: a greedy planner episode per training reset fits V; restored
+    # decisions also try the candidates ranked above the goal.
     iterated = tmp_path / "policy"
     arms = ["direct_latent", "offline/fast_floor@0.001", "online/fast_floor@0.001"]
     _run(
@@ -182,12 +183,15 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
         "--value-heads", 2, "--online-rounds", 1, "--online-episodes", 1,
         "--online-updates", 2, "--samples", 2, "--eval-repeats", 1,
         "--eval-workers", 1, "--goal-head", "--continuation", "policy",
-        "--trial-share", 1, "--arms", *arms,
+        "--trial-share", 1, "--trial-candidates", 3, "--direct-first",
+        "--arms", *arms,
     )  # fmt: skip
     summary = json.loads((iterated / "summary.json").read_text())
     assert set(summary["arms"]) == set(arms)
     (round_,) = summary["rounds"]
     assert round_["episodes"] == 3 and round_["greedy_success"] is not None
     assert round_["planner_returns"] > 0 and round_["goal_trials"] > 0
+    # Generation 0 is the executor's direct pursuit: V fits the goal trials first.
+    assert round_["v_fitted_on"] == "goal_trials"
     saved = load_weights(iterated / "weights.pt")["online"]
     assert not any(name.startswith("v_posterior.") for name in saved)

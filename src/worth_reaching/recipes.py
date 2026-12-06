@@ -132,6 +132,21 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         "the environment is restored to try the goal and the chosen subgoal",
     )
     parser.add_argument(
+        "--trial-candidates",
+        type=int,
+        default=1,
+        help="Training only: sampled candidates held for their duration from each "
+        "restored decision, the chosen subgoal and then the highest-ranked others "
+        "valued above the goal",
+    )
+    parser.add_argument(
+        "--direct-first",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="With --continuation policy, fit V in round 0 on the executor's goal "
+        "trials, so generation 0 is the executor's direct pursuit",
+    )
+    parser.add_argument(
         "--fast-budgets",
         type=float,
         nargs="+",

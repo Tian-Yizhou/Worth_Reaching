@@ -637,6 +637,23 @@ def test_policy_iteration_fits_v_on_the_greedy_planners_latest_returns_only(
     saved = np.load(tmp_path / "goal-trials.npz")
     assert saved["planner"].tolist() == [False, True, False, True]
 
+    # Generation 0 can be the executor's direct pursuit: round 0 fits V on goal trials.
+    fitted.clear()
+    _, rounds = correct(
+        collect,
+        OptionValue(2, 20, run.value),
+        options,
+        latents,
+        20,
+        replace(run, online=replace(run.online, direct_first=True)),
+        seed=lambda index: index,
+        out=tmp_path,
+    )
+    assert [returns.states[:, 0].tolist() for _, returns in fitted] == [[2.0], [5.0]]
+    assert [r["v_fitted_on"] for r in rounds] == ["goal_trials", "planner_returns"]
+    with pytest.raises(ValueError):
+        OptionRunConfig(online=OnlineConfig(direct_first=True))
+
 
 def test_restored_trials_try_the_goal_and_commit_to_the_chosen_subgoal():
     np = pytest.importorskip("numpy")
@@ -799,3 +816,69 @@ def test_floor_leaves_the_goal_only_on_held_out_advantage_and_snap_uses_the_bank
         snapping._snap(np.array([[0.9, 1.2], [4.0, 4.0]], np.float32)),
         [[1.0, 1.0], [5.0, 5.0]],
     )
+
+
+def test_restored_decisions_also_try_the_candidates_a_maximum_would_pick():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from worth_reaching.evaluation.options import Branch, branch_point, restored_trials
+    from worth_reaching.planning.options import Option
+
+    # The value ranks two sampled candidates above the goal and chose the goal.
+    options = [
+        Option(np.array([0.0], np.float32), 2, 0),
+        Option(np.array([5.0], np.float32), 3, 0),
+        Option(np.array([9.0], np.float32), 4, 0),
+        Option(np.array([6.0], np.float32), 10, 0, goal=True),
+    ]
+    policy = SimpleNamespace(
+        log=SimpleNamespace(decisions=[{"step": 0, "goal": True, "explored": False}]),
+        current=SimpleNamespace(option=options[3]),
+        cache=options,
+        ranked=np.array([0.3, 0.9, 0.1, 0.2]),
+    )
+    branch = branch_point(policy, 2.0, np.array([2.0], np.float32))
+    assert not branch.subgoal
+    assert [(latent.tolist(), k) for latent, k in branch.others] == [
+        ([5.0], 3),
+        ([0.0], 2),
+    ]
+
+    position = {"x": 0.0}
+
+    def restore(snapshot):
+        position["x"] = snapshot
+
+    def step(action):
+        position["x"] += action
+        return np.array([position["x"]], np.float32), position["x"] == 6, False
+
+    def act(observation, latent):
+        return float(np.sign(latent[0] - observation[0]))
+
+    def encode(values):
+        return np.asarray(values, np.float32)
+
+    goal = np.array([6.0], np.float32)
+    chosen = Branch(
+        2, 2.0, np.array([2.0], np.float32), np.array([3.0]), 5, True, branch.others
+    )
+    for candidates, landings, spent in (
+        (1, [[3.0]], 4 + 5 + 3),
+        (2, [[3.0], [5.0]], 4 + 5 + 3 + 3),
+        (3, [[3.0], [5.0], [0.0]], 4 + 5 + 3 + 3 + 2),
+    ):
+        attempts, trials, used = restored_trials(
+            [chosen], restore, step, act, encode, goal, 10, 1, candidates
+        )
+        assert [a.landings[0].tolist() for a in attempts] == landings
+        assert used == spent and len(trials) == 2  # goal trials only for the choice
+    # Where the goal was chosen, every slot goes to the candidates ranked above it.
+    attempts, _, used = restored_trials(
+        [branch], restore, step, act, encode, goal, 10, 1, 2
+    )
+    assert [a.landings[0].tolist() for a in attempts] == [[5.0], [0.0]]
+    assert used == 4 + 3 + 2
+    assert not any(a.chosen[0] for a in attempts)
