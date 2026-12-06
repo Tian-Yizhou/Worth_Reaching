@@ -64,6 +64,29 @@ SEED_BASE = {"train": 9001, "dev": 43001, "test": 83001}
 (1 to 5000) and below the development resets."""
 
 
+def evaluation_seeds(
+    split: str, repeats: int, online: dict, archive: str, demonstrations: int
+) -> list[int]:
+    """The resets an evaluation plays. `dev` and `test` are held out. `train` is the
+    last online round's training resets, which the online value was fitted on, and
+    `archive` the resets of the training demonstrations, which the world model, the
+    executor and the offline value were fitted on."""
+    if split == "train":
+        if online["rounds"] < 1 or repeats > online["episodes"]:
+            raise ValueError("--eval-split train plays the last round's resets")
+        begin = SEED_BASE["train"] + (online["rounds"] - 1) * online["episodes"]
+        return list(range(begin, begin + repeats))
+    if split == "archive":
+        with np.load(archive) as stored:
+            if "seeds" not in stored.files:
+                raise ValueError(f"{archive} does not record its resets")
+            seeds = stored["seeds"][:demonstrations]
+        if repeats > len(seeds):
+            raise ValueError("The archive has fewer training demonstrations")
+        return [int(seed) for seed in seeds[:repeats]]
+    return list(range(SEED_BASE[split], SEED_BASE[split] + repeats))
+
+
 @dataclass(frozen=True, slots=True)
 class TokenTask:
     archive: str
@@ -594,7 +617,9 @@ def _evaluate(
             config.bank,
             config.completion.seed,
         )
-    seeds = list(range(SEED_BASE[split], SEED_BASE[split] + repeats))
+    seeds = evaluation_seeds(
+        split, repeats, provenance["recipe"]["online"], task.archive, len(train.ends)
+    )
     write_json(
         out / "manifest.json",
         {

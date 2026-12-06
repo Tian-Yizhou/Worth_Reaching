@@ -373,7 +373,12 @@ def main() -> None:
     )
     scene_options.add_argument("--out", type=Path, required=True)
     scene_options.add_argument("--task", type=int, choices=TASKS, action="append")
-    scene_options.add_argument("--eval-split", choices=("dev", "test"), default="dev")
+    scene_options.add_argument(
+        "--eval-split",
+        choices=("dev", "test", "train"),
+        default="dev",
+        help="train: the last online round's training resets of each task",
+    )
     scene_options.add_argument("--eval-repeats", type=int, default=20)
     scene_options.add_argument("--eval-workers", type=int, default=1)
     scene_options.add_argument(

@@ -129,7 +129,13 @@ def register_commands(commands) -> None:
         action="store_true",
         help="Encode the executor's observations with a token Transformer",
     )
-    parser.add_argument("--eval-split", choices=("dev", "test"), default="dev")
+    parser.add_argument(
+        "--eval-split",
+        choices=("dev", "test", "train", "archive"),
+        default="dev",
+        help="train: the last online round's training resets; archive: the training "
+        "demonstrations' resets",
+    )
     parser.add_argument("--eval-repeats", type=int, default=64)
     parser.add_argument("--eval-workers", type=int, default=8)
     add_option_arguments(parser)
