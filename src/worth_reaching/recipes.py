@@ -118,10 +118,11 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--continuation",
-        choices=("max", "v", "goal"),
+        choices=("max", "v", "goal", "policy"),
         default="max",
         help="With --goal-head, what a subgoal's backup continues with at its landing: "
-        "max(V, G), V or G",
+        "max(V, G), V, G, or V fitted on the greedy planner's own returns (policy "
+        "iteration; replaces --posterior)",
     )
     parser.add_argument(
         "--trial-share",

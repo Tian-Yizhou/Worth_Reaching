@@ -167,3 +167,27 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     assert set(replayed) == set(arms)
     for arm in arms[:2]:
         assert replayed[arm] == played[arm]
+
+    # Policy iteration: a greedy planner episode per training reset fits V.
+    iterated = tmp_path / "policy"
+    arms = ["direct_latent", "offline/fast_floor@0.001", "online/fast_floor@0.001"]
+    _run(
+        "token-options", "--task", "babyai-keycorridor", "--archive",
+        tmp_path / "train.npz", "--out", iterated, "--world-model", out,
+        "--reuse-executor", "--latent-size", 8, "--slots", 2,
+        "--model-width", 16, "--model-depth", 1, "--windows", 64, "--batch-size", 16,
+        "--codec-updates", 2, "--predictor-updates", 2, "--flow-updates", 2,
+        "--outcome-pairs", 64, "--max-horizon", 64, "--executor-updates", 2,
+        "--executor-batch-size", 16, "--value-updates", 2, "--value-options", 64,
+        "--value-heads", 2, "--online-rounds", 1, "--online-episodes", 1,
+        "--online-updates", 2, "--samples", 2, "--eval-repeats", 1,
+        "--eval-workers", 1, "--goal-head", "--continuation", "policy",
+        "--trial-share", 1, "--arms", *arms,
+    )  # fmt: skip
+    summary = json.loads((iterated / "summary.json").read_text())
+    assert set(summary["arms"]) == set(arms)
+    (round_,) = summary["rounds"]
+    assert round_["episodes"] == 3 and round_["greedy_success"] is not None
+    assert round_["planner_returns"] > 0 and round_["goal_trials"] > 0
+    saved = load_weights(iterated / "weights.pt")["online"]
+    assert not any(name.startswith("v_posterior.") for name in saved)
