@@ -414,11 +414,11 @@ def test_goal_head_fits_outcomes_and_subgoals_continue_with_the_better_of_v_and_
     torch = pytest.importorskip("torch")
     from worth_reaching.models.option_value import (
         NEVER,
-        GoalTrials,
         HindsightOptions,
         OptionBatches,
         OptionValue,
         OptionValueConfig,
+        Returns,
         option_value_loss,
     )
 
@@ -476,8 +476,12 @@ def test_goal_head_fits_outcomes_and_subgoals_continue_with_the_better_of_v_and_
         (0,),
     )(0)
     assert set(batch[8][:, 0].tolist()) == {0.0}  # only start 0 runs its whole budget
-    trials = GoalTrials(
-        latents[[3]], latents[[8]], np.array([7], np.int32), np.array([2], np.int32)
+    trials = Returns(
+        latents[[3]],
+        latents[[8]],
+        np.array([7], np.int32),
+        np.array([2], np.int32),
+        np.zeros(1, bool),
     )
     batch = OptionBatches(
         options,
@@ -488,6 +492,150 @@ def test_goal_head_fits_outcomes_and_subgoals_continue_with_the_better_of_v_and_
     )(0)
     assert set(batch[8][:, 0].tolist()) == {3.0}
     assert set(batch[11].tolist()) == {2}
+
+
+def test_policy_iteration_fits_v_on_the_greedy_planners_latest_returns_only(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from worth_reaching.evaluation.options import (
+        COLLECT,
+        COLLECT_GOAL,
+        COLLECT_GREEDY,
+        OnlineConfig,
+        OptionRunConfig,
+        correct,
+    )
+    from worth_reaching.models.option_value import (
+        NEVER,
+        HindsightOptions,
+        OptionAttempts,
+        OptionBatches,
+        OptionValue,
+        OptionValueConfig,
+        Returns,
+        option_value_loss,
+    )
+
+    config = OptionValueConfig(
+        width=8, depth=1, heads=2, goal_head=True, continuation="policy"
+    )
+    model = OptionValue(2, 20, config)
+    latent = torch.zeros(3, 2)
+    duration, budget = torch.tensor([5, 5, 5]), torch.tensor([20, 20, 20])
+    first, cost = torch.full((3,), NEVER), torch.full((3,), 0.01)
+    mask = torch.ones(3, 2, dtype=torch.bool)
+    model.state = lambda state, *_: torch.full((2, len(state)), 0.3)
+    model.goal = lambda state, *_: torch.full((2, len(state)), 0.8)
+    rows = (latent, latent, torch.tensor([10, 10, 10]), torch.tensor([4, NEVER, 2]))
+    (q_error, _), (v_error, v_mask), _ = option_value_loss(
+        model,
+        (latent, latent, latent, latent, duration, budget, first, torch.zeros(3))
+        + (*rows, torch.ones(3, dtype=torch.bool))
+        + (*rows, torch.tensor([True, True, False]), cost, mask),
+    )
+    q = model.option(latent, latent, latent, duration, budget, cost).T
+    # A subgoal continues with V, the planner's own value, even though G is higher.
+    assert torch.allclose(q - q_error, torch.tensor(-0.05 + 0.3), atol=1e-5)
+    # V's targets are the returns: reached after 4 actions, or the budget spent.
+    np.testing.assert_allclose((0.3 - v_error)[:2, 0].numpy(), [0.96, -0.1], atol=1e-6)
+    assert v_mask[:, 0].tolist() == [True, True, False]
+
+    # Generation 0 is direct pursuit: without the planner's returns V fits G's rows.
+    options = HindsightOptions(
+        starts=np.array([0, 1, 2]),
+        targets=np.array([5, 6, 4]),
+        durations=np.array([3, 3, 2]),
+        budgets=np.array([3, 9, 9]),
+        goals=np.array([5, 6, 7]),
+        first=np.array([NEVER, NEVER, NEVER], np.int32),
+    )
+    latents = np.arange(10, dtype=np.float32)[:, None].repeat(2, axis=1)
+    batch_config = OptionValueConfig(
+        batch_size=64, heads=2, goal_head=True, continuation="policy"
+    )
+    batch = OptionBatches(options, latents, batch_config, (0,))(0)
+    for column in range(8, 13):
+        assert torch.equal(batch[column], batch[column + 5])
+
+    def returns(state, planner, first=2):
+        return Returns(
+            latents[[state]],
+            latents[[8]],
+            np.array([7], np.int32),
+            np.array([first], np.int32),
+            np.array([planner]),
+        )
+
+    batch = OptionBatches(
+        options,
+        latents,
+        batch_config,
+        (0,),
+        trials=returns(3, False),
+        returns=returns(1, True),
+    )(0)
+    assert set(batch[8][:, 0].tolist()) == {3.0} and set(batch[13][:, 0].tolist()) == {
+        1.0
+    }
+
+    # Online, goal trials accumulate over rounds while V sees the latest returns only.
+    run = OptionRunConfig(
+        value=replace(batch_config, width=8, depth=1, updates=2, batch_size=8),
+        online=OnlineConfig(rounds=2, episodes=1, updates=2),
+    )
+    assert run.collection.floor and run.collection.explore > 0
+    arms = run.collection_arms(1.0)
+    assert list(arms) == [COLLECT, COLLECT_GOAL, COLLECT_GREEDY]
+    greedy = arms[COLLECT_GREEDY][1]
+    assert greedy.floor and greedy.explore == 0 and greedy.surprise == 1.0
+    with pytest.raises(ValueError):
+        OptionRunConfig(value=batch_config, online=OnlineConfig(posterior=True))
+    attempt = OptionAttempts(
+        *(latents[[0]],) * 4,
+        *(np.array([value], np.int32) for value in (3, 9, NEVER)),
+        np.ones(1, bool),
+    )
+    fitted = []
+
+    def collect(value, index):
+        rows = [
+            {"arm": arm, "steps": 5, "success": index == 1, "decisions": 1}
+            | {"first_success_step": 5, "goal_choices": 0}
+            for arm in (COLLECT, COLLECT_GOAL, COLLECT_GREEDY)
+        ]
+        state = 4 + index
+        return rows, [attempt], [returns(2, False), returns(state, True, 2 + index)]
+
+    import worth_reaching.evaluation.options as module
+
+    real = module.fit_option_value
+
+    def spy(*args, **kwargs):
+        fitted.append((kwargs["trials"], kwargs["returns"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "fit_option_value", spy)
+    _, rounds = correct(
+        collect,
+        OptionValue(2, 20, run.value),
+        options,
+        latents,
+        20,
+        run,
+        seed=lambda index: index,
+        out=tmp_path,
+    )
+    assert [len(trials) for trials, _ in fitted] == [1, 2]
+    assert [returns.states[:, 0].tolist() for _, returns in fitted] == [[4.0], [5.0]]
+    assert [r["greedy_success"] for r in rounds] == [0.0, 1.0]
+    assert [r["planner_returns"] for r in rounds] == [1, 1]
+    assert [r["goal_trials"] for r in rounds] == [1, 2]
+    saved = np.load(tmp_path / "goal-trials.npz")
+    assert saved["planner"].tolist() == [False, True, False, True]
 
 
 def test_restored_trials_try_the_goal_and_commit_to_the_chosen_subgoal():

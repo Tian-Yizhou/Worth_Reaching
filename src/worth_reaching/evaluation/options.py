@@ -4,6 +4,10 @@ A task supplies the environment, the executor and the bounds. This module holds 
 the Maze2D and Scene runs share: the online-correction rounds that continue fitting the
 option value on the executor's attempts, the arms that compare the offline and
 corrected values with and without shorter-budget proposals, and the per-arm summary.
+
+Under policy iteration (`--continuation policy`) each round also plays the collecting
+planner greedily, with the goal as its default (`floor`), on the same training resets;
+its returns alone fit the next generation's V.
 """
 
 import argparse
@@ -16,11 +20,11 @@ import numpy as np
 
 from worth_reaching.models.option_value import (
     NEVER,
-    GoalTrials,
     HindsightOptions,
     OptionAttempts,
     OptionValue,
     OptionValueConfig,
+    Returns,
     fit_option_value,
     goal_trials,
     value_range,
@@ -30,7 +34,7 @@ from worth_reaching.planning.options import OptionPlanner, PlannerConfig
 
 DIRECT, ORACLE, DIRECT_LATENT = "direct", "oracle", "direct_latent"
 OFFLINE, ONLINE = "offline", "online"
-COLLECT, COLLECT_GOAL = "collect", "collect_goal"
+COLLECT, COLLECT_GOAL, COLLECT_GREEDY = "collect", "collect_goal", "collect_greedy"
 ATTEMPTS_FILE = "executor-attempts.npz"
 TRIALS_FILE = "goal-trials.npz"
 
@@ -91,6 +95,10 @@ class OptionRunConfig:
     def __post_init__(self) -> None:
         if self.online.trial_share > 0 and not self.value.goal_head:
             raise ValueError("Restored trials fit the goal head: use --goal-head")
+        if self.iterates and self.online.posterior:
+            raise ValueError(
+                "Policy iteration replaces the posterior V: drop --posterior"
+            )
         if (
             not self.eval_costs
             or not set(self.eval_costs) <= set(self.value.time_costs)
@@ -113,17 +121,26 @@ class OptionRunConfig:
         return json.loads(json.dumps(settings))
 
     @property
+    def iterates(self) -> bool:
+        """Whether V is fitted by policy iteration on the planner's own returns."""
+        return self.value.continuation == "policy"
+
+    @property
     def collection(self) -> PlannerConfig:
+        """The collecting planner; under policy iteration it keeps the goal as its
+        default, as the planner whose value V learns does."""
         return replace(
             self.planner,
             time_cost=self.eval_costs[-1],
             proposal_budgets=self.fast_budgets,
             explore=self.online.explore,
+            floor=self.iterates,
         )
 
     def collection_arms(self, surprise: float) -> dict[str, "Arm"]:
         """The planner that collects attempts and, if enabled, uninterrupted goal
-        pursuit on the same training resets."""
+        pursuit on the same training resets; under policy iteration also the same
+        planner without exploration, whose returns fit V."""
         result: dict[str, Arm] = {
             COLLECT: (ONLINE, replace(self.collection, surprise=surprise))
         }
@@ -136,6 +153,11 @@ class OptionRunConfig:
                     subgoals=False,
                     interrupt=False,
                 ),
+            )
+        if self.iterates:
+            result[COLLECT_GREEDY] = (
+                ONLINE,
+                replace(self.collection, surprise=surprise, explore=0.0),
             )
         return result
 
@@ -152,7 +174,8 @@ def option_arms(
     commit-first arms measure the value's calibration with and without selection at
     the first decision. With `floor`, the corrected value with faster routes also
     plays with the goal as the default, with candidates snapped to archive encodings
-    (the task's planner needs a bank), and with both."""
+    (the task's planner needs a bank), and with both; and the offline value with the
+    goal as the default (under policy iteration, the first generation's planner)."""
     planner, cost = config.planner, config.eval_costs[-1]
     fast = replace(planner, time_cost=cost, proposal_budgets=config.fast_budgets)
     result: dict[str, Arm] = {bound: (ONLINE, bound) for bound in bounds}
@@ -192,6 +215,8 @@ def option_arms(
             ("snap_floor", {"snap": True, "floor": True}),
         ):
             result[f"online/fast_{name}@{cost:g}"] = (ONLINE, replace(fast, **change))
+        # Last, so that the earlier arms keep their random streams.
+        result[f"offline/fast_floor@{cost:g}"] = (OFFLINE, replace(fast, floor=True))
     return result
 
 
@@ -223,10 +248,11 @@ def archive_bank(
 
 
 Collect = Callable[
-    [OptionValue, int], tuple[list[dict], list[OptionAttempts], list[GoalTrials]]
+    [OptionValue, int], tuple[list[dict], list[OptionAttempts], list[Returns]]
 ]
-"""Play one round of training resets with a value; return rows, attempts and goal
-trials (each row counts its trial steps under `trial_steps`)."""
+"""Play one round of training resets with a value; return rows, attempts and returns:
+goal trials and the greedy planner's (each row counts its trial steps under
+`trial_steps`)."""
 
 
 def correct(
@@ -240,7 +266,11 @@ def correct(
     seed: Callable[[int], int],
     out: Path,
 ) -> tuple[OptionValue, list[dict]]:
-    """Collect the executor's attempts in rounds and continue fitting the value."""
+    """Collect the executor's attempts in rounds and continue fitting the value.
+
+    Goal trials accumulate over rounds, since direct pursuit does not change. Under
+    policy iteration, V fits only the latest round's greedy planner returns: the
+    planner that the current Q ranks options for."""
     online = config.online
     value = restore_weights(
         OptionValue(latents.shape[-1], limit, config.value), weights(offline)
@@ -248,15 +278,22 @@ def correct(
     if online.posterior:
         value.split_posterior()
     gathered: list[OptionAttempts] = []
-    tried: list[GoalTrials] = []
+    tried: list[Returns] = []
     rounds = []
     for index in range(online.rounds):
-        rows, collected, trials = collect(value.eval(), index)
+        rows, collected, played = collect(value.eval(), index)
         gathered += collected
-        tried += trials
+        tried += played
         attempts = OptionAttempts.concatenate(gathered)
-        trials = GoalTrials.concatenate(tried) if tried else None
-        rounds.append(_round(index, rows, attempts, trials))
+        everything = Returns.concatenate(tried) if tried else None
+        trials = everything.where(~everything.planner) if everything else None
+        returns = None
+        if config.iterates:
+            returns = Returns.concatenate(played) if played else None
+            returns = returns.where(returns.planner) if returns else None
+            if returns is None or not len(returns):
+                raise ValueError("Policy iteration needs the greedy planner's returns")
+        rounds.append(_round(index, rows, attempts, trials, returns))
         value = fit_option_value(
             options,
             latents,
@@ -269,6 +306,7 @@ def correct(
             model=value,
             updates=online.updates,
             trials=trials if config.value.goal_head else None,
+            returns=returns,
         )
         rounds[-1]["value_range"] = value_range(
             value.eval(), options, latents, config.eval_costs[-1]
@@ -280,10 +318,10 @@ def correct(
             **{name: getattr(attempts, name) for name in OptionAttempts.__slots__},
         )
     if tried:
-        trials = GoalTrials.concatenate(tried)
+        trials = Returns.concatenate(tried)
         np.savez_compressed(
             out / TRIALS_FILE,
-            **{name: getattr(trials, name) for name in GoalTrials.__slots__},
+            **{name: getattr(trials, name) for name in Returns.__slots__},
         )
     return value.eval(), rounds
 
@@ -292,15 +330,18 @@ def _round(
     index: int,
     rows: list[dict],
     attempts: OptionAttempts,
-    trials: GoalTrials | None = None,
+    trials: Returns | None = None,
+    returns: Returns | None = None,
 ) -> dict:
-    """Collection statistics; success and choices are those of the planner episodes.
-    Steps spent in restored trials are counted apart from the episodes' own."""
+    """Collection statistics; success and choices are those of the exploring planner's
+    episodes. Steps spent in restored trials are counted apart from the episodes'
+    own."""
     goal_rows = [row for row in rows if row["arm"] == COLLECT_GOAL]
+    greedy_rows = [row for row in rows if row["arm"] == COLLECT_GREEDY]
     environment_steps = sum(row["steps"] for row in rows)
     trial_steps = sum(row.get("trial_steps", 0) for row in rows)
     episodes = len(rows)
-    rows = [row for row in rows if row["arm"] != COLLECT_GOAL]
+    rows = [row for row in rows if row["arm"] == COLLECT]
     successes = [row["first_success_step"] for row in rows if row["success"]]
     decisions = sum(row["decisions"] for row in rows)
     return {
@@ -322,6 +363,13 @@ def _round(
         "goal_trials": len(trials) if trials is not None else 0,
         "goal_trial_success": float(np.mean(trials.first < NEVER))
         if trials is not None and len(trials)
+        else None,
+        "greedy_success": float(np.mean([row["success"] for row in greedy_rows]))
+        if greedy_rows
+        else None,
+        "planner_returns": len(returns) if returns is not None else 0,
+        "planner_return_success": float(np.mean(returns.first < NEVER))
+        if returns is not None and len(returns)
         else None,
     }
 
@@ -491,7 +539,7 @@ def restored_trials(
     goal: np.ndarray,
     limit: int,
     stride: int,
-) -> tuple[list[OptionAttempts], list[GoalTrials], int]:
+) -> tuple[list[OptionAttempts], list[Returns], int]:
     """From each kept decision state: pursue the goal uninterrupted for the remaining
     budget; and, where the value chose a subgoal, commit to it for its whole duration
     (an attempt with its real landing), then pursue the goal from the landing. Returns
@@ -561,17 +609,22 @@ def collect_episode(
     restore=None,
     step: Step | None = None,
     act=None,
-) -> tuple[list[OptionAttempts], list[GoalTrials], int]:
+) -> tuple[list[OptionAttempts], list[Returns], int]:
     """What one training episode teaches the value: the planner's attempts, goal
-    trials along an uninterrupted goal pursuit (with a goal head), and the restored
-    trials from kept decisions. Returns them with the trial steps spent."""
+    trials along an uninterrupted goal pursuit (with a goal head), the greedy
+    planner's returns (under policy iteration), and the restored trials from kept
+    decisions. Returns them with the trial steps spent."""
     found = attempts(policy, trajectory, goal, first, limit)
     collected = [found] if found is not None else []
-    trials: list[GoalTrials] = []
+    trials: list[Returns] = []
     stride = online.trial_stride if online is not None else 8
     encode = policy.completion.encode_observations
     if arm == COLLECT_GOAL and getattr(policy.value, "g", None) is not None:
         trials.append(goal_trials(encode, trajectory, goal, first, limit, stride))
+    if arm == COLLECT_GREEDY:
+        trials.append(
+            goal_trials(encode, trajectory, goal, first, limit, stride, planner=True)
+        )
     spent = 0
     if branches:
         more, tried, spent = restored_trials(

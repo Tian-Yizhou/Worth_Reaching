@@ -39,6 +39,7 @@ A text version of the method as it runs now. The current experiments use the `tr
  │ V_prior(z_t, z_g, b, λ)   offline upper expectile (0.7) of Q, frozen online                      │──► argmax over 193
  │ V_post(z_t, z_g, b, λ)    online mean of Q over the planner's value choices                      │     (z*, k*)
  │ G(z_t, z_g, b, λ)         the goal option: outcomes of goal pursuit only (--goal-head)           │
+ │ V(z_t, z_g, b, λ)         policy iteration: greedy planner's returns (replaces V_prior, V_post)  │
  └──────────────────────────────────────────────────────────────────────────────────────────────────┘
                      │ (z*, k*)
  ┌───────────────────▼──── (5) Executor π: latent-goal GCIVL ─────────────────────────────────────┐
@@ -60,10 +61,11 @@ A text version of the method as it runs now. The current experiments use the `tr
 2. **Predictor `P`.** A causal Transformer over the goal latent, the budget, the encoded history with its actions, and one query token per offset. It outputs the mean latent at each of the 8 offsets: a deterministic forecast.
 3. **Residual flow `F`.** A DiT with one token per offset learns, by conditional flow matching, the residual between the true future latents and the forecast, scaled per dimension by `σ`. Each sample is one possible future across all 8 offsets.
 4. **Values.** An option is "pursue latent `z` for at most `k` actions". Reward: terminal success (1) minus `λ` per action; returns are undiscounted and every bootstrap is clipped to `[−λ(b − k), 1 − λ]`. Each function has 4 heads, each trained on a bootstrap mask (0.8) of every batch; the heads' spread is the planner's switching margin.
-   - **`Q`** scores sampled options. Target: `1 − λd` if the goal is reached after `d` actions during the option, `−λb` if the budget runs out, otherwise `−λk + C(s_{t+k})`, where the continuation `C` is chosen by `--continuation`: `max(V, G)` (default), `V`, or `G`.
+   - **`Q`** scores sampled options. Target: `1 − λd` if the goal is reached after `d` actions during the option, `−λb` if the budget runs out, otherwise `−λk + C(s_{t+k})`, where the continuation `C` is chosen by `--continuation`: `max(V, G)` (default), `V`, `G`, or `policy`, the planner's own `V` below.
    - **`V_prior`** (offline): the upper expectile (0.7) of the target `Q` over the options the archive pursued from a state. It assumes the executor repeats the demonstrator's options, so online it is frozen as a prior.
    - **`V_post`** (online, `--posterior`): initialized from the prior, then the mean of the target `Q` over the options the planner chose by value from a state. Every backup bootstraps from it.
    - **`G`** (`--goal-head`): the return of pursuing `z_g` uninterrupted for the rest of the budget. Targets are outcomes, never bootstraps: archive goal options followed to their end offline; online, goal trials only. The planner ranks the goal candidate by `G` instead of `Q`.
+   - **`V` under policy iteration** (`--continuation policy`, with `--goal-head`; replaces `V_prior` and `V_post`): the value of one planner, fitted only on Monte Carlo returns of that planner's own episodes, never on a maximum over options. Generation 0 is direct pursuit, so offline `V` fits the same goal outcomes as `G`. Each online round, the planner that ranks options by the current `Q` (with `floor`) plays one greedy episode per training reset; `V` is refitted on returns at every 8th state of those episodes (latest round only), and `Q = −λk + V(landing)` then values "pursue `z`, then continue as that planner". The next round's planner improves on it in turn, so chains of subgoals grow one generation at a time.
 5. **Executor `π` (latent-goal GCIVL).** Goal-conditioned implicit V-learning (expectile 0.9, discount 0.99) on raw observations with frozen latent goals `E(s_goal)`, standardized before the networks (`normalize_goals`). Value goals mix the current state (0.2), a later state of the same trajectory (0.5) and a random state (0.3). A goal counts as reached when the task's success test holds between the state and the goal's observation (`success = "task"`). The actor learns by advantage-weighted regression (`α = 10`; weighted cross-entropy for discrete actions) and acts deterministically: the mean action, or the most likely one. It pursues any latent, sampled or `z_g`. It is not updated online.
 
 ## Training order
@@ -77,12 +79,13 @@ Each stage is trained on the frozen outputs of the stages before it.
 | 3 | `F` | residuals of `P`, frozen `E` |
 | 4 | `π` | archive, goals = frozen `E` of archive states |
 | 5 | `Q`, `V_prior` (and `G` offline) | 1M hindsight options from the archive: segment `s_t → s_{t+k}` pursued `E(s_{t+k})`; 25% pursue the terminal goal; 20% of goals come from another trajectory |
-| 6 | `Q`, `V_post`, `G` | 3 rounds of 256 training-reset episodes, mixed 1:1 with stage 5 options, 50k updates per round |
+| 6 | `Q`, `V_post` (or `V`), `G` | 3 rounds of 256 training-reset episodes, mixed 1:1 with stage 5 options, 50k updates per round |
 
 Stage 6, online correction, collects with the planner itself:
 
 - At each decision a random sampled candidate is pursued instead of the value's choice with probability 0.2; these attempts train `Q` but not `V_post`.
 - Every training reset also gets one episode of uninterrupted goal pursuit, a goal trial.
+- Under policy iteration, the collecting planner keeps the goal as its default (`floor`), and every training reset also gets one episode of the same planner without exploration, whose returns fit `V`.
 - With `--trial-share 0.2`, the simulator is restored, during training only, at 20% of the collecting planner's decisions: from there the executor pursues the goal, and where the value chose a subgoal, holds it for its duration and then pursues the goal. Every 8th state of a goal pursuit is a goal-trial label for `G`. Trial steps are counted apart (`trial_environment_steps`). Evaluation never restores.
 - `--reuse-executor` (tokenized tasks) and `--regions` (Scene) keep stages 1 to 4 from an earlier run, so only the values change.
 
@@ -96,14 +99,14 @@ Stage 6, online correction, collects with the planner itself:
 
 The terminal goal is one candidate in every comparison. Direct latent pursuit (`direct_latent`) is this loop with the goal as the only candidate. Its re-scoring then never changes the choice, so it pursues `z_g` for the whole budget.
 
-Two evaluation settings change this loop (the `fast_floor`, `fast_snap` and `fast_snap_floor` arms):
+Two settings change this loop (the `fast_floor`, `fast_snap` and `fast_snap_floor` arms; `offline/fast_floor` plays the offline value with the floor):
 
 - **`floor`:** the goal is the default. The planner leaves it, at a decision or by a switch, only if the candidate's advantage over `G`, valued by heads that took no part in choosing it, exceeds its spread across heads.
 - **`snap`:** every sampled latent is replaced by the nearest of 200,000 encoded archive states, so candidates lie on the encoding manifold.
 
 ## Component count
 
-At a decision, the choice passes through `E`, `P`, `F`, `Q` or `G`, and `π`; its training targets pass through `V_post`, which bootstraps from `Q`, and in stage 5 through `V_prior`. Of these, `G` and the executor's success labels are fitted on outcomes only. `Q`, `V_prior` and `V_post` bootstrap from one another.
+At a decision, the choice passes through `E`, `P`, `F`, `Q` or `G`, and `π`; its training targets pass through `V_post`, which bootstraps from `Q`, and in stage 5 through `V_prior`. Of these, `G` and the executor's success labels are fitted on outcomes only. `Q`, `V_prior` and `V_post` bootstrap from one another. Under policy iteration `V` is also fitted on outcomes only, so `Q` bootstraps from one outcome-fitted value and nothing bootstraps from `Q`.
 
 ## MLP backbone
 
