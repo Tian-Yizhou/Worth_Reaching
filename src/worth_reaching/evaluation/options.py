@@ -63,10 +63,19 @@ class OnlineConfig:
     value chose a subgoal there, to commit to that subgoal and then try the goal."""
     trial_stride: int = 8
     """Every `trial_stride`-th state of an uninterrupted goal pursuit is a goal trial."""
+    trial_candidates: int = 1
+    """Sampled candidates held for their whole duration from each restored decision:
+    the subgoal the value chose there, then the highest-ranked others valued above the
+    goal, so the candidates a maximum would pick learn their real landings."""
+    direct_first: bool = False
+    """Under policy iteration, fit V in round 0 on the executor's goal trials rather
+    than the planner's returns, so generation 0 is the executor's direct pursuit, not
+    the demonstrator's outcomes that offline V fits."""
 
     def __post_init__(self) -> None:
         if (
-            min(self.episodes, self.updates, self.trial_stride) < 1
+            min(self.episodes, self.updates, self.trial_stride, self.trial_candidates)
+            < 1
             or self.rounds < 0
             or not 0 <= self.explore <= 1
             or not 0 < self.online_share <= 1
@@ -99,6 +108,8 @@ class OptionRunConfig:
             raise ValueError(
                 "Policy iteration replaces the posterior V: drop --posterior"
             )
+        if self.online.direct_first and not self.iterates:
+            raise ValueError("--direct-first needs --continuation policy")
         if (
             not self.eval_costs
             or not set(self.eval_costs) <= set(self.value.time_costs)
@@ -287,13 +298,18 @@ def correct(
         attempts = OptionAttempts.concatenate(gathered)
         everything = Returns.concatenate(tried) if tried else None
         trials = everything.where(~everything.planner) if everything else None
-        returns = None
+        returns = own = None
         if config.iterates:
-            returns = Returns.concatenate(played) if played else None
-            returns = returns.where(returns.planner) if returns else None
+            latest = Returns.concatenate(played) if played else None
+            own = latest.where(latest.planner) if latest else None
+            # Generation 0 can be the executor's direct pursuit: this round's trials.
+            direct = online.direct_first and index == 0
+            returns = latest.where(~latest.planner) if direct and latest else own
             if returns is None or not len(returns):
-                raise ValueError("Policy iteration needs the greedy planner's returns")
-        rounds.append(_round(index, rows, attempts, trials, returns))
+                raise ValueError("Policy iteration needs returns to fit V on")
+        rounds.append(_round(index, rows, attempts, trials, own))
+        if returns is not None:
+            rounds[-1]["v_fitted_on"] = "goal_trials" if direct else "planner_returns"
         value = fit_option_value(
             options,
             latents,
@@ -394,6 +410,8 @@ def settings(args: argparse.Namespace) -> dict:
             updates=args.online_updates,
             posterior=args.posterior,
             trial_share=args.trial_share,
+            trial_candidates=args.trial_candidates,
+            direct_first=args.direct_first,
         ),
         "planner": PlannerConfig(
             samples=args.samples, risk=args.risk, margin=args.margin
@@ -514,12 +532,26 @@ class Branch:
     duration: int
     subgoal: bool
     """The value chose a sampled subgoal here (not the goal, not exploration)."""
+    others: tuple = ()
+    """The other sampled candidates valued above the goal here, best first, as
+    (latent, duration) pairs."""
 
 
 def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
-    """The planner's latest decision, kept with the environment's state before it."""
+    """The planner's latest decision, kept with the environment's state before it,
+    with the sampled candidates its value ranked above the goal."""
     decision = policy.log.decisions[-1]
     option = policy.current.option
+    options, utility = policy.cache, policy.ranked
+    goals = [index for index, other in enumerate(options) if other.goal]
+    bar = utility[goals[0]] if goals else -np.inf
+    others = tuple(
+        (options[index].latent, int(options[index].duration))
+        for index in np.argsort(-utility, kind="stable")
+        if not options[index].goal
+        and options[index] is not option
+        and utility[index] > bar
+    )
     return Branch(
         decision["step"],
         snapshot,
@@ -527,6 +559,7 @@ def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
         option.latent,
         int(option.duration),
         not decision["goal"] and not decision["explored"],
+        others,
     )
 
 
@@ -539,34 +572,30 @@ def restored_trials(
     goal: np.ndarray,
     limit: int,
     stride: int,
+    candidates: int = 1,
 ) -> tuple[list[OptionAttempts], list[Returns], int]:
     """From each kept decision state: pursue the goal uninterrupted for the remaining
-    budget; and, where the value chose a subgoal, commit to it for its whole duration
-    (an attempt with its real landing), then pursue the goal from the landing. Returns
-    the attempts, the goal trials and the environment steps spent."""
+    budget; where the value chose a subgoal, commit to it for its whole duration (an
+    attempt with its real landing), then pursue the goal from the landing; and commit
+    to the next-ranked candidates valued above the goal, up to `candidates` subgoals in
+    all, each an attempt with its real landing. Returns the attempts, the goal trials
+    and the environment steps spent."""
     target = encode(goal[None])[0]
     attempts, trials, spent = [], [], 0
-    for branch in branches:
-        remaining = limit - branch.step
+
+    def commit(branch, latent, duration, remaining):
         restore(branch.snapshot)
-        trajectory, first, _ = pursue(step, act, branch.observation, target, remaining)
-        spent += len(trajectory) - 1
-        trials.append(goal_trials(encode, trajectory, goal, first, remaining, stride))
-        if not branch.subgoal:
-            continue
-        restore(branch.snapshot)
-        commanded = min(branch.duration, remaining)
+        commanded = min(duration, remaining)
         trajectory, first, done = pursue(
-            step, act, branch.observation, branch.latent, commanded
+            step, act, branch.observation, latent, commanded
         )
         ran = len(trajectory) - 1
-        spent += ran
         states = encode(np.stack([branch.observation, trajectory[-1]]))
         attempts.append(
             OptionAttempts(
                 states[:1],
                 target[None],
-                branch.latent[None].astype(np.float32),
+                np.asarray(latent, np.float32)[None],
                 states[1:],
                 np.array([commanded if first else ran], np.int32),
                 np.array([remaining], np.int32),
@@ -574,14 +603,29 @@ def restored_trials(
                 np.zeros(1, dtype=bool),
             )
         )
-        if first is None and not done and ran < remaining:
-            follow, reached, _ = pursue(
-                step, act, trajectory[-1], target, remaining - ran
+        return trajectory, first, done, ran
+
+    for branch in branches:
+        remaining = limit - branch.step
+        restore(branch.snapshot)
+        trajectory, first, _ = pursue(step, act, branch.observation, target, remaining)
+        spent += len(trajectory) - 1
+        trials.append(goal_trials(encode, trajectory, goal, first, remaining, stride))
+        if branch.subgoal:
+            trajectory, first, done, ran = commit(
+                branch, branch.latent, branch.duration, remaining
             )
-            spent += len(follow) - 1
-            trials.append(
-                goal_trials(encode, follow, goal, reached, remaining - ran, stride)
-            )
+            spent += ran
+            if first is None and not done and ran < remaining:
+                follow, reached, _ = pursue(
+                    step, act, trajectory[-1], target, remaining - ran
+                )
+                spent += len(follow) - 1
+                trials.append(
+                    goal_trials(encode, follow, goal, reached, remaining - ran, stride)
+                )
+        for latent, duration in branch.others[: candidates - branch.subgoal]:
+            spent += commit(branch, latent, duration, remaining)[3]
     return attempts, trials, spent
 
 
@@ -628,7 +672,15 @@ def collect_episode(
     spent = 0
     if branches:
         more, tried, spent = restored_trials(
-            list(branches), restore, step, act, encode, goal, limit, stride
+            list(branches),
+            restore,
+            step,
+            act,
+            encode,
+            goal,
+            limit,
+            stride,
+            online.trial_candidates if online is not None else 1,
         )
         collected += more
         trials += tried

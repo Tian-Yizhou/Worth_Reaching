@@ -85,8 +85,8 @@ Stage 6, online correction, collects with the planner itself:
 
 - At each decision a random sampled candidate is pursued instead of the value's choice with probability 0.2; these attempts train `Q` but not `V_post`.
 - Every training reset also gets one episode of uninterrupted goal pursuit, a goal trial.
-- Under policy iteration, the collecting planner keeps the goal as its default (`floor`), and every training reset also gets one episode of the same planner without exploration, whose returns fit `V`.
-- With `--trial-share 0.2`, the simulator is restored, during training only, at 20% of the collecting planner's decisions: from there the executor pursues the goal, and where the value chose a subgoal, holds it for its duration and then pursues the goal. Every 8th state of a goal pursuit is a goal-trial label for `G`. Trial steps are counted apart (`trial_environment_steps`). Evaluation never restores.
+- Under policy iteration, the collecting planner keeps the goal as its default (`floor`), and every training reset also gets one episode of the same planner without exploration, whose returns fit `V`. Offline `V` fits the demonstrator's goal outcomes; with `--direct-first`, round 0 fits `V` on the executor's goal trials instead, so generation 0 is the executor's own direct pursuit.
+- With `--trial-share 0.2`, the simulator is restored, during training only, at 20% of the collecting planner's decisions: from there the executor pursues the goal, and where the value chose a subgoal, holds it for its duration and then pursues the goal. With `--trial-candidates n`, up to `n` sampled candidates are held for their duration from each restored state: the chosen subgoal, then the highest-ranked others valued above `G`, each an attempt with its real landing, so the candidates a maximum would pick learn where the executor actually ends up. Every 8th state of a goal pursuit is a goal-trial label for `G`. Trial steps are counted apart (`trial_environment_steps`). Evaluation never restores.
 - `--reuse-executor` (tokenized tasks) and `--regions` (Scene) keep stages 1 to 4 from an earlier run, so only the values change.
 
 ## Planning loop

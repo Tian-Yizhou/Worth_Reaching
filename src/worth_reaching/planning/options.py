@@ -163,6 +163,8 @@ class OptionPlanner:
         self.step = 0
         self.current: Selected | None = None
         self.cache: list[Option] = []
+        self.ranked: np.ndarray | None = None
+        """The utility of each cached candidate at the latest decision."""
         self.start_latent: np.ndarray | None = None
         self.log = PlannerLog()
 
@@ -325,7 +327,7 @@ class OptionPlanner:
         self.current = Selected(
             chosen, float(utility[best]), float(heads[:, best].std())
         )
-        self.cache = options
+        self.cache, self.ranked = options, utility
         by_value = best == greedy and len(options) > 1
         self.log.pursued.append((self.step, chosen.latent, chosen.duration, by_value))
         sampled = [i for i, option in enumerate(options) if not option.goal]
