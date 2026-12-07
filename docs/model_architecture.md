@@ -2,6 +2,16 @@
 
 A text version of the method as it runs now. The current experiments use the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
 
+## The method and this implementation
+
+The method has four stages: a JEPA latent that keeps only what decides success; a value that picks a subgoal in that latent, with the terminal goal always a candidate; a generative model that produces a feasible path from the current state to the chosen subgoal, whose near waypoints the executor follows; and, when the subgoal is missed, a corrected value and a new plan. [Method](latent-subgoal-research.md)
+
+The implementation below departs from it in three places, which are being brought in line in order. [Plan](latent-subgoal-research.md#12-realign-the-planner-with-the-method)
+
+- **Latent.** In Scene, states that match on every part the success test checks still keep about three quarters of their latent distance.
+- **Path.** The predictor and flow sample the subgoal candidates themselves, at their query offsets. Nothing generates a path to the chosen subgoal; the executor pursues the chosen latent directly.
+- **Revision.** A missed subgoal is not judged in the latent. The value is corrected from the executor's attempts between rounds, and the planner switches among cached candidates by value.
+
 ## Notation
 
 | Symbol | Meaning |
