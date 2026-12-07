@@ -276,15 +276,21 @@ def correct(
     *,
     seed: Callable[[int], int],
     out: Path,
+    start: OptionValue | None = None,
 ) -> tuple[OptionValue, list[dict]]:
     """Collect the executor's attempts in rounds and continue fitting the value.
 
     Goal trials accumulate over rounds, since direct pursuit does not change. Under
     policy iteration, V fits only the latest round's greedy planner returns: the
-    planner that the current Q ranks options for."""
+    planner that the current Q ranks options for. `start` continues an earlier
+    correction's value (on other tasks) instead of the offline one; its attempts
+    are not carried over."""
     online = config.online
+    if start is not None and online.posterior:
+        raise ValueError("Continue an earlier correction without --posterior")
     value = restore_weights(
-        OptionValue(latents.shape[-1], limit, config.value), weights(offline)
+        OptionValue(latents.shape[-1], limit, config.value),
+        weights(offline if start is None else start),
     )
     if online.posterior:
         value.split_posterior()

@@ -79,6 +79,19 @@ def test_scene_pipeline_runs_with_the_transformer_world_model(tmp_path):
     summary = json.loads((options / "summary.json").read_text())
     assert {"direct_latent", "online/fast@0.001"} <= set(summary["arms"])
 
+    # Carry the corrected value to another task: new rounds on Task 3, evaluated on 2.
+    carried = tmp_path / "carried"
+    _run(
+        "scene-options", "--regions", regions, "--out", carried, "--online-from",
+        options, "--train-task", 3, "--value-updates", 2, "--value-options", 64,
+        "--value-heads", 2, "--value-slots", 2, "--online-rounds", 1,
+        "--online-episodes", 1, "--online-updates", 2, "--samples", 2, *common,
+    )  # fmt: skip
+    manifest = json.loads((carried / "manifest.json").read_text())
+    assert manifest["online_from"] == str(options)
+    assert manifest["training_resets"]["tasks"] == [3]
+    assert manifest["evaluation"]["tasks"] == [2]
+
 
 def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     pytest.importorskip("minigrid")

@@ -159,6 +159,8 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         workers=args.eval_workers,
         trained=args.trained,
         offline_from=args.offline_from,
+        online_from=args.online_from,
+        train_tasks=tuple(dict.fromkeys(args.train_task)) if args.train_task else None,
         arm_names=tuple(args.arms) if args.arms else None,
     )
 
@@ -373,6 +375,19 @@ def main() -> None:
     )
     scene_options.add_argument("--out", type=Path, required=True)
     scene_options.add_argument("--task", type=int, choices=TASKS, action="append")
+    scene_options.add_argument(
+        "--train-task",
+        type=int,
+        choices=TASKS,
+        action="append",
+        help="Play the online rounds on these tasks (default: the evaluated ones)",
+    )
+    scene_options.add_argument(
+        "--online-from",
+        type=Path,
+        help="Keep the offline value of an earlier scene-options run and continue its "
+        "online value with new rounds",
+    )
     scene_options.add_argument(
         "--eval-split",
         choices=("dev", "test", "train"),
