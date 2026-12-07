@@ -838,6 +838,7 @@ def test_restored_decisions_also_try_the_candidates_a_maximum_would_pick():
         current=SimpleNamespace(option=options[3]),
         cache=options,
         ranked=np.array([0.3, 0.9, 0.1, 0.2]),
+        history=[],
     )
     branch = branch_point(policy, 2.0, np.array([2.0], np.float32))
     assert not branch.subgoal

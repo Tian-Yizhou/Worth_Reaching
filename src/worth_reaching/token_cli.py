@@ -4,7 +4,11 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
-from worth_reaching.recipes import add_option_arguments
+from worth_reaching.recipes import (
+    abstraction,
+    add_abstraction_arguments,
+    add_option_arguments,
+)
 
 TASK_NAMES = (
     "babyai-keycorridor",
@@ -68,6 +72,7 @@ def _token_options(args: argparse.Namespace) -> dict[str, object]:
         archive_path=args.archive,
         trained=args.trained,
         arm_names=tuple(args.arms) if args.arms else None,
+        abstraction=abstraction(args),
     )
 
 
@@ -136,6 +141,7 @@ def register_commands(commands) -> None:
         help="train: the last online round's training resets; archive: the training "
         "demonstrations' resets",
     )
+    add_abstraction_arguments(parser)
     parser.add_argument("--eval-repeats", type=int, default=64)
     parser.add_argument("--eval-workers", type=int, default=8)
     add_option_arguments(parser)

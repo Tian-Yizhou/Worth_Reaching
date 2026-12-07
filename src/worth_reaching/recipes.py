@@ -166,3 +166,39 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         default=1.0,
         help="Value change, in spreads, that triggers a switch or new candidates",
     )
+
+
+def abstraction(args: argparse.Namespace):
+    """The abstract world model's settings, or None without --abstract."""
+    if not args.abstract:
+        return None
+    from worth_reaching.evaluation.abstraction import AbstractConfig
+
+    return AbstractConfig(
+        invariance_weight=args.invariance_weight,
+        outcome_pairs=args.abstract_outcome_pairs,
+        equivalent_draws=args.abstract_outcome_pairs,
+    )
+
+
+def add_abstraction_arguments(command) -> None:
+    command.add_argument(
+        "--abstract",
+        action="store_true",
+        help="Add an abstract world model for subgoals and values and a path model "
+        "the executor follows to each chosen subgoal (trained here, or kept from the "
+        "reused run)",
+    )
+    command.add_argument(
+        "--invariance-weight",
+        type=float,
+        default=10.0,
+        help="Weight pulling together states the success test cannot tell apart",
+    )
+    command.add_argument(
+        "--abstract-outcome-pairs",
+        type=int,
+        default=2_000_000,
+        help="Labeled outcome pairs (and drawn equivalent pairs) for the abstract "
+        "encoder",
+    )

@@ -12,6 +12,11 @@ online value on new tasks.
 
 Each arm then plays the official development resets in closed loop. Scene has no
 privileged path planner, so direct execution is the only bound.
+
+With `abstraction`, the run keeps the scene-regions world model and executor and adds
+an abstract world model and a path model (`evaluation/abstraction.py`): the values,
+candidates and goal live in the abstract latent, and the executor follows a generated
+path to each chosen subgoal (`planning/paths.py`).
 """
 
 import gzip
@@ -30,6 +35,13 @@ import torch
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.evaluation import options as shared
+from worth_reaching.evaluation.abstraction import (
+    AbstractConfig,
+    earlier_abstraction,
+    fit_abstraction,
+    load_abstraction,
+    save_abstraction,
+)
 from worth_reaching.evaluation.options import (
     OFFLINE,
     ONLINE,
@@ -62,6 +74,7 @@ from worth_reaching.models.training import (
     weights,
 )
 from worth_reaching.planning.options import OptionPlanner, surprise_threshold
+from worth_reaching.planning.paths import PathFollower
 from worth_reaching.tasks.ogbench_manipulation.environment import Manipulation
 from worth_reaching.tasks.ogbench_manipulation.spec import (
     ACTION_SIZE,
@@ -172,9 +185,11 @@ def _start_worker(
     limit,
     online=None,
     bank=None,
+    path=None,
 ):
     torch.set_num_threads(1)
     _WORKER.update(
+        follower=None if path is None else PathFollower(path, latent_executor.act),
         bank=bank,
         env=Manipulation(SCENE),
         completion=completion,
@@ -204,6 +219,7 @@ def _policy(arm: str, task: int, seed: int):
         setting,
         action_size=ACTION_SIZE,
         bank=worker["bank"],
+        follower=worker["follower"],
     )
 
 
@@ -254,6 +270,7 @@ def _play(batch: list[tuple[str, int, int]], collect: bool = False):
                 restore,
                 env.step,
                 _WORKER["latent_executor"].act,
+                _WORKER["follower"],
             )
             collected += more
             trials += tried
@@ -272,6 +289,7 @@ def _pool(
     limit,
     online=None,
     bank=None,
+    path=None,
 ):
     return ProcessPoolExecutor(
         workers,
@@ -286,6 +304,7 @@ def _pool(
             limit,
             online,
             bank,
+            path,
         ),
     )
 
@@ -309,6 +328,7 @@ def run(
     online_from: Path | None = None,
     train_tasks: tuple[int, ...] | None = None,
     arm_names: tuple[str, ...] | None = None,
+    abstraction: AbstractConfig | None = None,
 ) -> dict:
     """Fit, correct and evaluate the values, or evaluate those of `trained`.
 
@@ -317,7 +337,8 @@ def run(
     `online_from` keeps an earlier run's offline value and continues its online
     value with new rounds, so a correction on some tasks can be carried to others.
     The online rounds play `train_tasks` (default: the evaluated `tasks`).
-    `arm_names` evaluates only those arms.
+    `arm_names` evaluates only those arms. `abstraction` adds the abstract world
+    model and the path model, trained here or kept from the reused run.
     """
     train_tasks = tasks if train_tasks is None else train_tasks
     if sum(run is not None for run in (trained, offline_from, online_from)) > 1:
@@ -346,8 +367,32 @@ def run(
     executor_run = Path(regions["executor_run"])
     executor, _ = load_executor(executor_run)
     regions_sha = sha256((regions_run / WEIGHTS_FILE).read_bytes()).hexdigest()
-    limit, model = SCENE.action_limit, completion.config
+    limit = SCENE.action_limit
+    source = trained or offline_from or online_from
+    abstract_entry = earlier_abstraction(source, abstraction is not None)
     out.mkdir(parents=True, exist_ok=False)
+    path_model = None
+    if abstract_entry is not None:
+        completion, path_model = load_abstraction(abstract_entry, completion)
+    elif abstraction is not None:
+        full = completion.config
+        settings = dict(
+            history=full.history, queries=full.queries, max_horizon=full.max_horizon
+        )
+        completion, path_model = fit_abstraction(
+            completion,
+            train.sample_windows(
+                np.random.default_rng([full.seed, 800]), full.windows, **settings
+            ),
+            validation.sample_windows(np.random.default_rng(801), 512, **settings),
+            train,
+            scene_success,
+            limit,
+            abstraction,
+            out / "checkpoints",
+        )
+        abstract_entry = save_abstraction(out, completion, path_model, abstraction)
+    model = completion.config
     windows = validation.sample_windows(
         np.random.default_rng(801),
         512,
@@ -409,6 +454,7 @@ def run(
                 collection,
                 limit,
                 config.online,
+                path=path_model,
             ) as pool:
                 results = list(pool.map(partial(_play, collect=True), shards))
             return (
@@ -493,6 +539,7 @@ def run(
             "trained_run": str(trained) if trained else None,
             "offline_from": str(offline_from) if offline_from else None,
             "online_from": str(online_from) if online_from else None,
+            "abstraction": abstract_entry,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,
@@ -530,6 +577,7 @@ def run(
         every,
         limit,
         bank=bank,
+        path=path_model,
     ) as pool:
         rows = [row for shard, *_ in pool.map(_play, shards) for row in shard]
     rows.sort(key=lambda row: (row["task"], row["arm"], row["seed"]))

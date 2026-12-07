@@ -6,11 +6,25 @@ A text version of the method as it runs now. The current experiments use the `tr
 
 The method has four stages: a JEPA latent that keeps only what decides success; a value that picks a subgoal in that latent, with the terminal goal always a candidate; a generative model that produces a feasible path from the current state to the chosen subgoal, whose near waypoints the executor follows; and, when the subgoal is missed, a corrected value and a new plan. [Method](latent-subgoal-research.md)
 
-The implementation below departs from it in three places, which are being brought in line in order. [Plan](latent-subgoal-research.md#12-realign-the-planner-with-the-method)
+The single-module implementation below departs from it in three places, which are being brought in line in order. [Plan](latent-subgoal-research.md#12-realign-the-planner-with-the-method)
 
 - **Latent.** In Scene, states that match on every part the success test checks still keep about three quarters of their latent distance.
 - **Path.** The predictor and flow sample the subgoal candidates themselves, at their query offsets. Nothing generates a path to the chosen subgoal; the executor pursues the chosen latent directly.
 - **Revision.** A missed subgoal is not judged in the latent. The value is corrected from the executor's attempts between rounds, and the planner switches among cached candidates by value.
+
+[Two modules](#two-modules) address the first two.
+
+## Two modules
+
+With `--abstract`, the latent of subgoals and the latent the executor acts on are separate. One encoder cannot serve both: trained with outcome supervision, it first encodes what the success test checks and then, as training goes on, lets the arm back into the latent without improving outcome prediction (in Scene, the distance between states the test cannot tell apart, relative to states it can, rose from 0.07 at 2,000 updates to 0.44 at 20,000).
+
+| Module | Trained | Serves |
+|---|---|---|
+| Abstract world model `E_a`, `P_a`, `F_a` | `E_a` as `E` (JEPA, VICReg, outcome supervision on 2M pairs), plus invariance: the squared distance between `E_a` of two states of one episode that the success test cannot tell apart, weight 10. Then `P_a` and `F_a` on its frozen latents. | The value's inputs `z_t`, `z_g`; candidate subgoals sampled by `F_a`; the snapping bank; the outcome head `f(b)` is kept for judging arrival. |
+| Path model `P_p`, `F_p` | On the frozen full encoder `E`, with the goal read through `E_a`: the same windows, so `P_p` and `F_p` learn the full-latent path from the history to a goal given as an abstract latent within a span. | The path the executor follows to a chosen subgoal. |
+| Full encoder `E` and executor `π` | Kept from the one-module run. | `π` pursues full latents: the waypoints, or `E(s_goal)` for the goal. |
+
+When the planner selects a sampled subgoal `(z_a, k)`, at a decision or by a switch, `F_p` samples one path from the current history toward `z_a` with span `k`: full latents at the offsets `⌊i·k/9⌋`, `i = 1 … 8`. The executor pursues each waypoint until the next one is due, and the last until `k` runs out. The goal option is pursued by `E(s_goal)` as before, so direct latent pursuit, the planner's floor, is unchanged. Restored trials follow paths the same way.
 
 ## Notation
 

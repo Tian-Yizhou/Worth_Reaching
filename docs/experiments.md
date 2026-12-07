@@ -425,6 +425,17 @@ uv run --no-sync wr scene-options --regions "$regions_run/seed-7" --out "$run_di
 ```
 
 The value, online and planner options match `pointmaze-options`. The default tasks are 2 to 5 with 20 development resets each. There is no oracle, so the arms are `direct`, `direct_latent`, both values with and without faster routes, and the three ablations. `summary.json` reports every arm overall and by task. `--trained` reuses both values of an earlier run with the same value recipe and world model, and `--offline-from` reuses only the offline value and repeats the online correction. To measure transfer to new tasks, `--train-task` (repeatable) plays the online rounds on other tasks than the evaluated `--task`s, and `--online-from RUN` keeps that run's offline value and continues its online value with new rounds, without its attempts, so a correction on some tasks can be carried to others with a given number of resets. A smoke run uses `--task 2 --eval-repeats 1 --value-updates 2 --value-options 64 --samples 2 --online-rounds 1 --online-episodes 2 --online-updates 2`.
+
+### Plan with two modules
+
+`--abstract`, in `scene-options` and `token-options`, keeps the full world model and the latent-goal executor (of `--regions`, or of `--world-model` with `--reuse-executor`) and adds two models ([architecture](model_architecture.md#two-modules)): an abstract world model whose encoder is also trained for invariance between states the success test cannot tell apart (`--invariance-weight`, default 10; `--abstract-outcome-pairs`, default 2,000,000), and a path model that generates full-latent paths to a goal given in the abstract latent. Values, candidates and the goal are then abstract latents, and the executor follows the path to each chosen subgoal; the goal is still pursued by its full encoding, so `direct_latent` replays the one-module run. Both models are saved in `world-models.pt` and recorded under `abstraction` in the manifest; `--trained`, `--offline-from` and `--online-from` reuse them and need `--abstract` exactly when the reused run has them.
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 --abstract \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --out results/scene-two-modules
+```
+
+Training both models in Scene adds about two to three hours to a run.
 ### Compare native CPU and batched CUDA Scene evaluation
 
 `scene-evaluate` loads a completed `scene-latent` run and evaluates the frozen controller and planner. Use the same checkpoint, tasks, split, seeds and budgets for both backends. On Linux x86-64, add `--extra scene-warp` to the Scene install for CUDA physics.

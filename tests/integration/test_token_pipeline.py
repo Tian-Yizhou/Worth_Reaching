@@ -93,6 +93,72 @@ def test_scene_pipeline_runs_with_the_transformer_world_model(tmp_path):
     assert manifest["evaluation"]["tasks"] == [2]
 
 
+def test_scene_two_modules_plan_with_an_abstract_world_model(tmp_path):
+    """--abstract trains an abstract world model and a path model on the kept
+    scene-regions run, plans with values on abstract latents, follows generated paths
+    in restored trials, and reuses both models with --trained."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("ogbench")
+    pytest.importorskip("torch")
+    for suffix, seed in (("", 5), ("-val", 6)):
+        path = tmp_path / f"scene-play-v0{suffix}.npz"
+        _archive(np, path, seed)
+        data = dict(np.load(path))
+        # Hold the cube, buttons and slides within each episode, so that states of an
+        # episode pass the success test together.
+        observations = data["observations"]
+        for episode in (slice(0, 15), slice(15, 30)):
+            observations[episode, 19:] = observations[episode.start, 19:]
+        np.savez(path, **data)
+    (tmp_path / "tiny.toml").write_text(TINY)
+    executor, regions, options = (tmp_path / name for name in ("e", "r", "o"))
+    common = ("--data-dir", tmp_path, "--task", 2, "--eval-repeats", 1)
+    _run(
+        "scene-executor", "--out", executor, "--updates", 2, "--batch-size", 16, *common
+    )
+    _run(
+        "scene-regions", "--executor", executor, "--out", regions,
+        "--config", tmp_path / "tiny.toml", "--latent-updates", 2,
+        "--latent-batch-size", 16, "--latent-goal-slots", 2, "--latent-success", "task",
+        "--latent-normalize-goals", "--region-updates", 2, "--decoder-windows", 8,
+        "--sample-repeats", 1, "--recall-levels", 0.75, "--region-samples", 4, *common,
+    )  # fmt: skip
+    values = (
+        "--value-updates", 2, "--value-options", 64, "--value-heads", 2,
+        "--value-slots", 2, "--samples", 2,
+    )  # fmt: skip
+    _run(
+        "scene-options", "--regions", regions, "--out", options, "--abstract",
+        "--abstract-outcome-pairs", 64, "--online-rounds", 1, "--online-episodes", 1,
+        "--online-updates", 2, "--goal-head", "--continuation", "policy",
+        "--trial-share", 1, "--trial-candidates", 2, *values, *common,
+    )  # fmt: skip
+    manifest = json.loads((options / "manifest.json").read_text())
+    assert manifest["abstraction"]["abstract"]["invariance_weight"] == 10.0
+    assert manifest["abstraction"]["path"]["invariance_weight"] == 0.0
+    summary = json.loads((options / "summary.json").read_text())
+    assert summary["rounds"][0]["trial_environment_steps"] > 0
+    assert {"direct_latent", "online/fast_floor@0.001"} <= set(summary["arms"])
+
+    again = tmp_path / "again"
+    _run(
+        "scene-options", "--regions", regions, "--out", again, "--trained", options,
+        "--abstract", "--goal-head", "--continuation", "policy", "--trial-share", 1,
+        "--trial-candidates", 2, "--online-rounds", 1, "--online-episodes", 1,
+        *values, *common,
+    )  # fmt: skip
+    assert json.loads((again / "manifest.json").read_text())["abstraction"]["run"] == (
+        str(options)
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(
+            "scene-options", "--regions", regions, "--out", tmp_path / "mixed",
+            "--trained", options, "--goal-head", "--continuation", "policy",
+            "--trial-share", 1, "--trial-candidates", 2, "--online-rounds", 1,
+            "--online-episodes", 1, *values, *common,
+        )  # fmt: skip
+
+
 def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     pytest.importorskip("minigrid")
     pytest.importorskip("torch")
@@ -147,6 +213,38 @@ def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     for name, value in earlier["executor"].items():
         assert (saved["executor"][name] == value).all()
     assert any(name.startswith("g.") for name in saved["online"])
+
+    # Two modules: the abstract world model and the path model on the kept full
+    # world model and executor, then evaluated again from the trained run.
+    shape = (
+        "--latent-size", 8, "--slots", 2, "--model-width", 16, "--model-depth", 1,
+        "--windows", 64, "--batch-size", 16, "--codec-updates", 2,
+        "--predictor-updates", 2, "--flow-updates", 2, "--outcome-pairs", 64,
+        "--max-horizon", 64, "--executor-updates", 2, "--executor-batch-size", 16,
+        "--value-updates", 2, "--value-options", 64, "--value-heads", 2,
+        "--online-rounds", 1, "--online-episodes", 1, "--online-updates", 2,
+        "--samples", 2, "--eval-repeats", 1, "--eval-workers", 1, "--goal-head",
+        "--continuation", "policy", "--trial-share", 1, "--trial-candidates", 2,
+        "--abstract", "--abstract-outcome-pairs", 256,
+    )  # fmt: skip
+    two = tmp_path / "two-modules"
+    _run(
+        "token-options", "--task", "babyai-keycorridor", "--archive",
+        tmp_path / "train.npz", "--out", two, "--world-model", out,
+        "--reuse-executor", *shape,
+    )  # fmt: skip
+    manifest = json.loads((two / "manifest.json").read_text())
+    assert manifest["abstraction"]["abstract"]["invariance_weight"] == 10.0
+    (round_,) = json.loads((two / "summary.json").read_text())["rounds"]
+    assert round_["trial_environment_steps"] > 0
+    trained = tmp_path / "two-modules-again"
+    _run(
+        "token-options", "--task", "babyai-keycorridor", "--archive",
+        tmp_path / "train.npz", "--out", trained, "--trained", two, *shape,
+    )  # fmt: skip
+    assert json.loads((trained / "manifest.json").read_text())["abstraction"][
+        "run"
+    ] == str(two)
 
     # Evaluation only: the same episodes for a selection of arms, plus the arms that
     # keep the goal as the default and snap candidates to archive encodings.

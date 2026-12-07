@@ -541,6 +541,8 @@ class Branch:
     others: tuple = ()
     """The other sampled candidates valued above the goal here, best first, as
     (latent, duration) pairs."""
+    history: tuple = ()
+    """The planner's history at the decision, for a follower's path model."""
 
 
 def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
@@ -566,6 +568,7 @@ def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
         int(option.duration),
         not decision["goal"] and not decision["explored"],
         others,
+        tuple(policy.history),
     )
 
 
@@ -579,21 +582,31 @@ def restored_trials(
     limit: int,
     stride: int,
     candidates: int = 1,
+    follower=None,
 ) -> tuple[list[OptionAttempts], list[Returns], int]:
     """From each kept decision state: pursue the goal uninterrupted for the remaining
     budget; where the value chose a subgoal, commit to it for its whole duration (an
     attempt with its real landing), then pursue the goal from the landing; and commit
     to the next-ranked candidates valued above the goal, up to `candidates` subgoals in
     all, each an attempt with its real landing. Returns the attempts, the goal trials
-    and the environment steps spent."""
+    and the environment steps spent. With a `follower`, a subgoal is pursued along a
+    generated path and the goal by its full encoding."""
     target = encode(goal[None])[0]
+    pursued = target if follower is None else follower.encode(goal)
     attempts, trials, spent = [], [], 0
 
-    def commit(branch, latent, duration, remaining):
+    def commit(branch, latent, duration, remaining, order=0):
         restore(branch.snapshot)
         commanded = min(duration, remaining)
+        executor = (
+            act
+            if follower is None
+            else follower.pursuer(
+                branch.history, latent, commanded, branch.step * 64 + order
+            )
+        )
         trajectory, first, done = pursue(
-            step, act, branch.observation, latent, commanded
+            step, executor, branch.observation, latent, commanded
         )
         ran = len(trajectory) - 1
         states = encode(np.stack([branch.observation, trajectory[-1]]))
@@ -614,7 +627,7 @@ def restored_trials(
     for branch in branches:
         remaining = limit - branch.step
         restore(branch.snapshot)
-        trajectory, first, _ = pursue(step, act, branch.observation, target, remaining)
+        trajectory, first, _ = pursue(step, act, branch.observation, pursued, remaining)
         spent += len(trajectory) - 1
         trials.append(goal_trials(encode, trajectory, goal, first, remaining, stride))
         if branch.subgoal:
@@ -624,14 +637,16 @@ def restored_trials(
             spent += ran
             if first is None and not done and ran < remaining:
                 follow, reached, _ = pursue(
-                    step, act, trajectory[-1], target, remaining - ran
+                    step, act, trajectory[-1], pursued, remaining - ran
                 )
                 spent += len(follow) - 1
                 trials.append(
                     goal_trials(encode, follow, goal, reached, remaining - ran, stride)
                 )
-        for latent, duration in branch.others[: candidates - branch.subgoal]:
-            spent += commit(branch, latent, duration, remaining)[3]
+        for order, (latent, duration) in enumerate(
+            branch.others[: candidates - branch.subgoal], start=1
+        ):
+            spent += commit(branch, latent, duration, remaining, order)[3]
     return attempts, trials, spent
 
 
@@ -659,6 +674,7 @@ def collect_episode(
     restore=None,
     step: Step | None = None,
     act=None,
+    follower=None,
 ) -> tuple[list[OptionAttempts], list[Returns], int]:
     """What one training episode teaches the value: the planner's attempts, goal
     trials along an uninterrupted goal pursuit (with a goal head), the greedy
@@ -687,6 +703,7 @@ def collect_episode(
             limit,
             stride,
             online.trial_candidates if online is not None else 1,
+            follower,
         )
         collected += more
         trials += tried
