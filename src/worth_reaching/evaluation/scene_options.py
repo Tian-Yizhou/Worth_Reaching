@@ -4,9 +4,11 @@ A `scene-regions` run supplies the world model and the latent-goal GCIVL executo
 its `scene-executor` run supplies the observation-goal executor for direct execution.
 This runner fits the option value on hindsight options from the Scene archive, whose
 terminal success is the official scene predicate, or reuses it from an earlier run.
-Online rounds run the planner on training resets of the evaluated tasks, with seeds
-disjoint from the development and test resets, and continue fitting the value on the
-executor's attempts. The environment steps they use are reported with each round.
+Online rounds run the planner on training resets of the evaluated tasks, or of other
+tasks to measure transfer, with seeds disjoint from the development and test resets,
+and continue fitting the value on the executor's attempts. The environment steps they
+use are reported with each round. A correction can also continue an earlier run's
+online value on new tasks.
 
 Each arm then plays the official development resets in closed loop. Scene has no
 privileged path planner, so direct execution is the only bound.
@@ -304,21 +306,30 @@ def run(
     workers: int = 1,
     trained: Path | None = None,
     offline_from: Path | None = None,
+    online_from: Path | None = None,
+    train_tasks: tuple[int, ...] | None = None,
     arm_names: tuple[str, ...] | None = None,
 ) -> dict:
     """Fit, correct and evaluate the values, or evaluate those of `trained`.
 
     `offline_from` reuses the offline value of an earlier run and repeats only the
-    online correction, so two corrections can start from the same prior. `arm_names`
-    evaluates only those arms.
+    online correction, so two corrections can start from the same prior.
+    `online_from` keeps an earlier run's offline value and continues its online
+    value with new rounds, so a correction on some tasks can be carried to others.
+    The online rounds play `train_tasks` (default: the evaluated `tasks`).
+    `arm_names` evaluates only those arms.
     """
-    if trained is not None and offline_from is not None:
-        raise ValueError("Reuse either the trained values or the offline value")
+    train_tasks = tasks if train_tasks is None else train_tasks
+    if sum(run is not None for run in (trained, offline_from, online_from)) > 1:
+        raise ValueError(
+            "Reuse the trained values, the offline value or the online one"
+        )
     if (
         not 0 < repeats <= TRAIN_SEED_OFFSET
         or workers < 1
         or not tasks
-        or not set(tasks) <= set(TASKS)
+        or not train_tasks
+        or not set(tasks) | set(train_tasks) <= set(TASKS)
     ):
         raise ValueError("Use positive repeats, workers and official Scene tasks")
     train, validation = (
@@ -359,7 +370,11 @@ def run(
             config=config.value,
             rng=np.random.default_rng([model.seed, 7100]),
         )
-        if offline_from is None:
+        start = None
+        if online_from is not None:
+            loaded = _load(online_from, regions_sha, model.latent_size, config)[0]
+            offline, start = loaded[OFFLINE], loaded[ONLINE]
+        elif offline_from is None:
             offline = fit_option_value(
                 options,
                 latents,
@@ -378,7 +393,7 @@ def run(
 
         def collect(value, index):
             planned = [
-                (arm, tasks[episode % len(tasks)], train_base + seed)
+                (arm, train_tasks[episode % len(train_tasks)], train_base + seed)
                 for episode, seed in enumerate(
                     range(index * episodes, (index + 1) * episodes)
                 )
@@ -411,6 +426,7 @@ def run(
             config,
             seed=lambda index: stream_seed(model.seed, 7300, index),
             out=out,
+            start=start,
         )
         values = {OFFLINE: offline.eval(), ONLINE: online}
         save_weights(
@@ -443,15 +459,20 @@ def run(
         bank = shared.archive_bank(
             completion.encode_observations, train.observations, config.bank, model.seed
         )
+    if trained is None:
+        resets = {
+            "tasks": list(train_tasks),
+            "seeds": [
+                SCENE.seed_base + TRAIN_SEED_OFFSET,
+                SCENE.seed_base
+                + TRAIN_SEED_OFFSET
+                + config.online.rounds * config.online.episodes,
+            ],
+        }
+    else:
+        resets = json.loads((trained / "manifest.json").read_text())["training_resets"]
     if split == "train":
-        played = (
-            list(tasks)
-            if trained is None
-            else json.loads((trained / "manifest.json").read_text())["training_resets"][
-                "tasks"
-            ]
-        )
-        starts = training_starts(played, recipe["online"], tasks, repeats)
+        starts = training_starts(resets["tasks"], recipe["online"], tasks, repeats)
         seeds = sorted({seed for _, seed in starts})
     else:
         start_seed = SCENE.seed_base + SEED_OFFSETS[split]
@@ -471,19 +492,12 @@ def run(
             "executor_run": str(executor_run),
             "trained_run": str(trained) if trained else None,
             "offline_from": str(offline_from) if offline_from else None,
+            "online_from": str(online_from) if online_from else None,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,
             "rounds": rounds,
-            "training_resets": {
-                "tasks": list(tasks),
-                "seeds": [
-                    SCENE.seed_base + TRAIN_SEED_OFFSET,
-                    SCENE.seed_base
-                    + TRAIN_SEED_OFFSET
-                    + config.online.rounds * config.online.episodes,
-                ],
-            },
+            "training_resets": resets,
             "planner": asdict(config.planner),
             "surprise_threshold": surprise,
             "bank": None if bank is None else len(bank),
