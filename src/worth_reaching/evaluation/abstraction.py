@@ -11,7 +11,8 @@ models are added:
   the goal through the abstract encoder. It generates the path the executor follows to
   a chosen subgoal (`planning/paths.py`).
 
-A region executor replaces the path model: a latent-goal GCIVL whose goals are abstract
+A realizer (`evaluation/realization.py`) or a region executor replaces the path model,
+which is then not trained. A region executor is a latent-goal GCIVL whose goals are abstract
 encodings, trained with success by the task's test. A goal is then a region, every
 state the test cannot tell apart from it, and the executor chooses its own way there.
 In Scene, after 150,000 updates it reached proposed regions twice as often as an
@@ -60,6 +61,10 @@ class AbstractConfig:
     """Pairs of any two archive states drawn for the same; in Scene about 0.3% pass,
     and most of those differ in the cube's orientation, which no same-episode pair
     does (results/region-planner.uXO1OP)."""
+    source: Path | None = None
+    """A directory whose world-models.pt holds an abstract world model trained on the
+    same full model with these settings, to reuse instead of training one; it needs
+    no path model when a realizer or a region executor replaces it."""
 
     def __post_init__(self) -> None:
         if (
@@ -79,18 +84,15 @@ def fit_abstraction(
     max_budget: int,
     config: AbstractConfig,
     out: Path,
-) -> tuple[LearnedCompletion, LearnedCompletion]:
-    """The abstract world model and the path model, on the full model's windows and
-    normalization."""
-    if full.config.backbone != "transformer":
+    *,
+    path: bool = True,
+) -> tuple[LearnedCompletion, LearnedCompletion | None]:
+    """The abstract world model and, with `path`, the path model, on the full model's
+    windows and normalization."""
+    if path and full.config.backbone != "transformer":
         raise ValueError("The path model reads goal latents: use the transformer")
     seed = full.config.seed
-    settings = replace(
-        full.config,
-        representation="predictive",
-        invariance_weight=config.invariance_weight,
-        outcome_pairs=config.outcome_pairs,
-    )
+    settings = abstract_settings(full, config)
     outcomes = label_outcomes(
         archive,
         reached,
@@ -117,6 +119,8 @@ def fit_abstraction(
         outcomes=outcomes,
         equivalents=equivalents,
     )
+    if not path:
+        return abstract, None
     path = fit(
         windows,
         heldout,
@@ -130,36 +134,62 @@ def fit_abstraction(
     return abstract, path
 
 
+def abstract_settings(full: LearnedCompletion, config: AbstractConfig):
+    """The abstract world model's settings: the full model's, with the predictive
+    representation, invariance and outcome supervision."""
+    return replace(
+        full.config,
+        representation="predictive",
+        invariance_weight=config.invariance_weight,
+        outcome_pairs=config.outcome_pairs,
+    )
+
+
+def _saved(model: LearnedCompletion) -> dict:
+    return {
+        **model.weights,
+        "mean": model.mean,
+        "scale": model.scale,
+        "flow_scale": model.flow_scale.numpy(),
+    }
+
+
 def save_abstraction(
-    out: Path, abstract: LearnedCompletion, path: LearnedCompletion, config
+    out: Path, abstract: LearnedCompletion, path: LearnedCompletion | None, config
 ) -> dict:
     """Save both models; returns the manifest entry that restores them."""
-    save_weights(
-        out / WORLD_MODELS,
-        {
-            "abstract": {
-                **abstract.weights,
-                "mean": abstract.mean,
-                "scale": abstract.scale,
-                "flow_scale": abstract.flow_scale.numpy(),
-            },
-            "path": {
-                **path.weights,
-                "mean": path.mean,
-                "scale": path.scale,
-                "flow_scale": path.flow_scale.numpy(),
-            },
-        },
+    models = {"abstract": _saved(abstract)}
+    if path is not None:
+        models["path"] = _saved(path)
+    save_weights(out / WORLD_MODELS, models)
+    return _entry(config, abstract.config, path, out)
+
+
+def reused_abstraction(
+    full: LearnedCompletion, config: AbstractConfig
+) -> tuple[dict, LearnedCompletion, LearnedCompletion | None]:
+    """The manifest entry and models of the abstract world model in `config.source`."""
+    values = load_weights(config.source / WORLD_MODELS)
+    abstract = LearnedCompletion.from_weights(
+        abstract_settings(full, config), values["abstract"]
     )
+    path = None
+    if "path" in values:
+        path = LearnedCompletion.from_weights(full.config, values["path"])
+    return _entry(config, abstract.config, path, config.source), abstract, path
+
+
+def _entry(config, abstract_config, path, run: Path) -> dict:
     return json.loads(
         json.dumps(
             {
                 "config": asdict(config),
-                "abstract": asdict(abstract.config),
-                "path": asdict(path.config),
-                "run": str(out),
+                "abstract": asdict(abstract_config),
+                "path": None if path is None else asdict(path.config),
+                "run": str(run),
                 "weights": WORLD_MODELS,
-            }
+            },
+            default=str,
         )
     )
 
@@ -188,14 +218,19 @@ def earlier_abstraction(source: Path | None, wanted: bool) -> dict | None:
 
 def load_abstraction(
     entry: dict, full: LearnedCompletion
-) -> tuple[LearnedCompletion, LearnedCompletion]:
-    """The abstract world model and the path model of a two-module run."""
+) -> tuple[LearnedCompletion, LearnedCompletion | None]:
+    """The abstract world model and the path model, if one was trained, of a
+    two-module run."""
     values = load_weights(Path(entry["run"]) / entry["weights"])
     cls = type(full.config)
     abstract = LearnedCompletion.from_weights(
         _config(cls, entry["abstract"]), values["abstract"]
     )
-    path = LearnedCompletion.from_weights(_config(cls, entry["path"]), values["path"])
+    path = None
+    if entry.get("path") is not None:
+        path = LearnedCompletion.from_weights(
+            _config(cls, entry["path"]), values["path"]
+        )
     return abstract, path
 
 

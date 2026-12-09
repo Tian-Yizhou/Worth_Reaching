@@ -197,6 +197,67 @@ def test_scene_two_modules_plan_with_an_abstract_world_model(tmp_path):
             "--trained", region, "--abstract", *pursuit, *values, *common,
         )  # fmt: skip
 
+    # A realizer replaces the path model: realization and tracker saved beside their
+    # entry (episodes here are too short for the default spans), reused with the
+    # offline value, then with the abstract world model alone by --abstract-from.
+    from worth_reaching.data.ogbench import load_state_archive
+    from worth_reaching.evaluation.abstraction import load_abstraction
+    from worth_reaching.evaluation.realization import (
+        RealizeConfig,
+        fit_realizer,
+        save_realizer,
+    )
+    from worth_reaching.evaluation.scene_options import load_regions
+    from worth_reaching.models.realization import RealizationConfig, TrackerConfig
+    from worth_reaching.tasks.ogbench_manipulation.spec import ACTION_SIZE, SCENE
+
+    entry = json.loads((options / "manifest.json").read_text())["abstraction"]
+    abstract, _ = load_abstraction(entry, load_regions(regions)[0])
+    archive = load_state_archive(
+        tmp_path / "scene-play-v0.npz",
+        observation_size=SCENE.observation_size,
+        action_size=ACTION_SIZE,
+    )
+    tiny = RealizeConfig(
+        realization=RealizationConfig(
+            keyframes=4, min_span=4, max_span=12, width=32, depth=1, heads=2,
+            updates=2, batch_size=8, flow_steps=2,
+        ),
+        tracker=TrackerConfig(reach=4, width=32, layers=1, updates=2, batch_size=16),
+        replan=4,
+    )  # fmt: skip
+    saved = tmp_path / "realizer"
+    save_realizer(
+        saved, *fit_realizer(archive, abstract, tiny, seed=0, out=saved), tiny, entry
+    )
+    realized = tmp_path / "realized"
+    _run(
+        "scene-options", "--regions", regions, "--out", realized, "--offline-from",
+        options, "--abstract", "--realize", "--realize-from", saved,
+        "--realize-replan", 4, "--arrival", 0.5, *pursuit, *values, *common,
+    )  # fmt: skip
+    manifest = json.loads((realized / "manifest.json").read_text())
+    assert manifest["realizer"]["run"] == str(saved)
+    assert manifest["realizer"]["replan"] == 4
+    assert manifest["abstraction"]["run"] == str(options)
+    summary = json.loads((realized / "summary.json").read_text())
+    assert summary["rounds"][0]["trial_environment_steps"] > 0
+    fresh = tmp_path / "realized-fresh"
+    _run(
+        "scene-options", "--regions", regions, "--out", fresh, "--abstract",
+        "--abstract-from", options, "--realize", "--realize-from", saved,
+        "--online-rounds", 1, "--online-episodes", 1, "--online-updates", 2,
+        *values, *common,
+    )  # fmt: skip
+    manifest = json.loads((fresh / "manifest.json").read_text())
+    assert manifest["abstraction"]["run"] == str(options)
+    assert manifest["abstraction"]["path"] is not None
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(
+            "scene-options", "--regions", regions, "--out", tmp_path / "unrealized",
+            "--trained", realized, "--abstract", *pursuit, *values, *common,
+        )  # fmt: skip
+
 
 def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     pytest.importorskip("minigrid")

@@ -1,18 +1,40 @@
 # Model Architecture
 
-A text version of the method as it runs now. The current experiments use the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
+A text version of the method and of the code as it runs now. The current experiments use the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
 
-## The method and this implementation
+## The method
 
-The method has four stages: a JEPA latent that keeps only what decides success; a value that picks a subgoal in that latent, with the terminal goal always a candidate; a generative model that produces a feasible path from the current state to the chosen subgoal, whose near waypoints the executor follows; and, when the subgoal is missed, a corrected value and a new plan. [Method](latent-subgoal-research.md)
+What to reach is decided in an abstract latent; how to reach it is generated in the real state space. [Method](latent-subgoal-research.md#the-method)
 
-The single-module implementation below departs from it in three places, which are being brought in line in order. [Plan](latent-subgoal-research.md#12-realign-the-planner-with-the-method)
+```
+ history h, current state s_t, terminal goal g, budget b
+        │
+ (1) abstract encoder E_a ── JEPA + outcome supervision + invariance between states the success
+        │                    test cannot tell apart (within and across episodes); a point = a region
+        ▼
+ (2) subgoal chain ───────── masked completion in E_a proposes regions z_1, z_2, … from (h, g, b);
+        │                    the value picks the chain that maximizes final success (goal always a
+        │                    candidate; direct pursuit is the lower bound)
+        ▼ next region z_1
+ (3) realization ─────────── generative model in the real state space: trajectory s_t → s* with
+        │                    E_a(s*) in region z_1, conditioned on h and z_1; regenerated every few steps
+        ▼ s_{t+1}, s_{t+2}, …
+ (4) state-space executor ── follows the trajectory (inverse dynamics, tracker or near-goal policy;
+        │                    task-dependent)
+        ▼ actions
+ (5) revise and replan ───── outcomes correct the value online; switch subgoals on a value drop,
+                             expired duration or surprise; arrival judged by E_a's outcome head
+```
 
-- **Latent.** In Scene, states that match on every part the success test checks still keep about three quarters of their latent distance.
-- **Path.** The predictor and flow sample the subgoal candidates themselves, at their query offsets. Nothing generates a path to the chosen subgoal; the executor pursues the chosen latent directly.
-- **Revision.** A missed subgoal is not judged in the latent. The value is corrected from the executor's attempts between rounds, and the planner switches among cached candidates by value.
+| Part | Status |
+|---|---|
+| (1) Abstract encoder | Implemented: `--abstract` (within-episode invariance), `--abstract-across-draws` (across episodes) |
+| (2) Subgoal chain | Implemented as the option planner below, on the abstract world model's proposals |
+| (3) Realization | `--realize`: a keyframe flow in the state space and a tracker (`models/realization.py`, `planning/realization.py`, `evaluation/realization.py`) |
+| (4) State-space executor | With `--realize`: a tracker toward the next keyframe, regenerated every 16 steps; the goal is still pursued by the latent-goal executor |
+| (5) Revise and replan | Implemented: online correction (posterior, policy iteration, goal head, restored trials at training time), switching among cached candidates, `--arrival` |
 
-[Two modules](#two-modules) address the first two.
+The rest of this page describes the code. The single-module planner (sections Figure to Planning loop) is the base. [Two modules](#two-modules) adds the abstract world model and two substitutes for parts 3 and 4 that did not work and are kept as ablations.
 
 ## Two modules
 
@@ -20,11 +42,15 @@ With `--abstract`, the latent of subgoals and the latent the executor acts on ar
 
 | Module | Trained | Serves |
 |---|---|---|
-| Abstract world model `E_a`, `P_a`, `F_a` | `E_a` as `E` (JEPA, VICReg, outcome supervision on 2M pairs), plus invariance: the squared distance between `E_a` of two states of one episode that the success test cannot tell apart, weight 10. Then `P_a` and `F_a` on its frozen latents. | The value's inputs `z_t`, `z_g`; candidate subgoals sampled by `F_a`; the snapping bank; the outcome head `f(b)` is kept for judging arrival. |
-| Path model `P_p`, `F_p` | On the frozen full encoder `E`, with the goal read through `E_a`: the same windows, so `P_p` and `F_p` learn the full-latent path from the history to a goal given as an abstract latent within a span. | The path the executor follows to a chosen subgoal. |
+| Abstract world model `E_a`, `P_a`, `F_a` | `E_a` as `E` (JEPA, VICReg, outcome supervision on 2M pairs), plus invariance: the squared distance between `E_a` of two states that the success test cannot tell apart, weight 10. Pairs come from 2M draws within episodes and, with `--abstract-across-draws` (default 20M), from draws of any two archive states, kept up to the within-episode count. Then `P_a` and `F_a` on its frozen latents. | The value's inputs `z_t`, `z_g`; candidate subgoals sampled by `F_a`; the snapping bank; the outcome head `f(b)` judges arrival (`--arrival`). |
+| Path model `P_p`, `F_p` (ablation) | On the frozen full encoder `E`, with the goal read through `E_a`: the same windows, so `P_p` and `F_p` learn the full-latent path from the history to a goal given as an abstract latent within a span. | Full-latent waypoints toward a chosen subgoal. The executor does not approach them (section 12 of the research plan). |
 | Full encoder `E` and executor `π` | Kept from the one-module run. | `π` pursues full latents: the waypoints, or `E(s_goal)` for the goal. |
 
 When the planner selects a sampled subgoal `(z_a, k)`, at a decision or by a switch, `F_p` samples one path from the current history toward `z_a` with span `k`: full latents at the offsets `⌊i·k/9⌋`, `i = 1 … 8`. The executor pursues each waypoint until the next one is due, and the last until `k` runs out. The goal option is pursued by `E(s_goal)` as before, so direct latent pursuit, the planner's floor, is unchanged. Restored trials follow paths the same way.
+
+**Region executor (ablation).** `--region-executor` replaces the path model and `π` with a latent-goal GCIVL whose goals are `E_a` encodings of archive states, rewarded by the task's success test (`--region-executor-updates`, default 1M; `--region-executor-from` reuses one trained on the same abstract world model). Every option, the goal included, is then pursued by its abstract latent. It reached proposed regions twice as often as a full-latent executor, but once `E_a` ignores the cube's orientation it no longer places the cube (Scene Task 4: 0.93 to 0.03): a region drops the cues a placement is learned from.
+
+**Arrival.** `--arrival p` ends a sampled subgoal when the outcome head of `E_a` gives probability at least `p` that the current state has reached it (budget 1); on held-out Scene pairs, `p = 0.9` has precision 0.90 and recall 0.89.
 
 ## Notation
 

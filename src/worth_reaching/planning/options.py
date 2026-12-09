@@ -27,10 +27,12 @@ Two settings change where candidates come from and when the goal may be left:
   noisy values otherwise favours overrated candidates, and direct pursuit of the goal
   should be the floor of the planner.
 
-With a `follower` (`planning/paths.py`), the completion and the value work in the
-abstract latent, and the executor no longer pursues a chosen subgoal itself: the
-follower generates a path to it in the full latent, and the executor pursues the
-path's waypoints in turn. The goal is pursued by its full encoding.
+With a `follower`, the completion and the value work in the abstract latent, and the
+executor no longer pursues a chosen subgoal itself: the follower makes an executor for
+each subgoal when it is selected. `planning/paths.py` generates a path in the full
+latent whose waypoints the latent executor pursues in turn; `planning/realization.py`
+realizes the subgoal as a trajectory in the state space, which a tracker follows. The
+goal is pursued by its full encoding.
 
 With `arrival`, a subgoal also ends when the completion's outcome head judges it
 reached: an abstract subgoal is a region, which the executor may pass through before
@@ -122,9 +124,9 @@ class Option:
     """Predicted latents at earlier offsets, as (step, latent)."""
     source: int = -1
     """The proposal budget that produced the candidate; -1 for the terminal goal."""
-    waypoints: tuple[tuple[int, np.ndarray], ...] = ()
-    """With a follower: the path to this subgoal generated when it was last selected,
-    as (actions after `start`, full latent)."""
+    pursue: Callable[..., np.ndarray] | None = None
+    """With a follower: the executor made for this subgoal when it was last selected,
+    called as `pursue(observation, None)` once per action."""
 
 
 @dataclass(slots=True)
@@ -217,17 +219,13 @@ class OptionPlanner:
             if self.goal_latent is None:
                 self.goal_latent = self.follower.encode(goal)
             return self.act_latent(observation, self.goal_latent)
-        from worth_reaching.planning.paths import waypoint
-
-        return self.act_latent(
-            observation, waypoint(option.waypoints, self.step - option.start)
-        )
+        return option.pursue(observation, None)
 
     def _follow(self, option: Option) -> None:
-        """Generate the path to a newly selected subgoal, with a follower."""
+        """Make the executor of a newly selected subgoal, with a follower."""
         if self.follower is None or option.goal:
             return
-        option.waypoints = self.follower.waypoints(
+        option.pursue = self.follower.pursuer(
             list(self.history),
             option.latent,
             option.duration,

@@ -187,6 +187,22 @@ def abstraction(args: argparse.Namespace):
         outcome_pairs=args.abstract_outcome_pairs,
         equivalent_draws=args.abstract_outcome_pairs,
         across_draws=args.abstract_across_draws,
+        source=args.abstract_from,
+    )
+
+
+def realize(args: argparse.Namespace):
+    """The realizer's settings, or None without --realize."""
+    if not args.realize:
+        return None
+    from worth_reaching.evaluation.realization import RealizeConfig
+    from worth_reaching.models.realization import RealizationConfig, TrackerConfig
+
+    return RealizeConfig(
+        realization=RealizationConfig(updates=args.realize_flow_updates),
+        tracker=TrackerConfig(updates=args.realize_tracker_updates),
+        replan=args.realize_replan or None,
+        source=args.realize_from,
     )
 
 
@@ -228,6 +244,42 @@ def add_abstraction_arguments(command) -> None:
         default=20_000_000,
         help="Pairs of any two archive states drawn to find more that the success "
         "test cannot tell apart, across episodes (0: same-episode pairs only)",
+    )
+    command.add_argument(
+        "--abstract-from",
+        type=Path,
+        help="Reuse the abstract world model in this directory's world-models.pt, "
+        "trained on the same full model with the same settings",
+    )
+    command.add_argument(
+        "--realize",
+        action="store_true",
+        help="With --abstract, realize each chosen subgoal as a trajectory in the "
+        "state space and follow it with a tracker, instead of following a latent path",
+    )
+    command.add_argument(
+        "--realize-from",
+        type=Path,
+        help="Reuse the realization model and tracker saved in this directory",
+    )
+    command.add_argument(
+        "--realize-flow-updates",
+        type=int,
+        default=100_000,
+        help="Updates of the realization model when it is trained here",
+    )
+    command.add_argument(
+        "--realize-tracker-updates",
+        type=int,
+        default=100_000,
+        help="Updates of the tracker when it is trained here",
+    )
+    command.add_argument(
+        "--realize-replan",
+        type=int,
+        default=16,
+        help="Realize the trajectory again from the current state every this many "
+        "steps (0: never)",
     )
     command.add_argument(
         "--region-executor",

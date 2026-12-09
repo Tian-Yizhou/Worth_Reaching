@@ -60,6 +60,10 @@ def _token_options(args: argparse.Namespace) -> dict[str, object]:
         **options | {"value": replace(options["value"], slots=slots)},
         max_trajectories=args.max_trajectories,
     )
+    if args.realize or args.abstract_from or args.region_executor:
+        raise SystemExit(
+            "--realize, --abstract-from and --region-executor are Scene-only"
+        )
     return run(
         args.task,
         args.out,

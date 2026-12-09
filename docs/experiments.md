@@ -436,6 +436,25 @@ uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scen
 ```
 
 Training both models in Scene adds about two to three hours to a run.
+
+`--abstract-across-draws` (default 20,000,000) adds invariance pairs of any two archive states the success test cannot tell apart, kept up to the number of within-episode pairs, so the abstract latent also ignores what never changes within an episode (in Scene, the cube's orientation); 0 keeps within-episode pairs only. `--region-executor` (Scene) replaces the path model and the latent executor with a GCIVL executor on abstract goals, trained after the abstract world model (`--region-executor-updates`, default 1,000,000, about 12 hours in Scene) or reused with `--region-executor-from DIR` when DIR holds `region-executor.json` for the same abstract world model. `--arrival p` ends a sampled subgoal when the abstract outcome head judges it reached with probability at least `p`. The path model and the region executor are ablations of the method's state-space realization ([method](latent-subgoal-research.md#the-method)).
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 \
+  --offline-from results/scene-two-modules --abstract --region-executor --arrival 0.9 \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --online-rounds 0 \
+  --out results/scene-region-executor
+```
+
+`--realize` (Scene, with `--abstract`) realizes each chosen subgoal in the state space: a flow generates 16 keyframes from the current state into the region, and a tracker moves toward the next keyframe, regenerating every `--realize-replan` steps (default 16; 0 never). The goal is still pursued by the latent-goal executor from its full encoding. No path model is trained. The realization model and tracker are trained after the abstract world model (`--realize-flow-updates`, `--realize-tracker-updates`, default 100,000 each, about 1.5 hours in Scene) or reused with `--realize-from DIR` when DIR holds `realizer.json` for the same abstract world model. `--abstract-from DIR` reuses the abstract world model in `DIR/world-models.pt`, trained on the same full model with the same settings, in a run that fits its own values.
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 \
+  --abstract --abstract-from results/region-across.oqbqoH \
+  --realize --realize-from results/realization.ElY7yD \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --online-rounds 0 \
+  --out results/scene-realize
+```
 ### Compare native CPU and batched CUDA Scene evaluation
 
 `scene-evaluate` loads a completed `scene-latent` run and evaluates the frozen controller and planner. Use the same checkpoint, tasks, split, seeds and budgets for both backends. On Linux x86-64, add `--extra scene-warp` to the Scene install for CUDA physics.
