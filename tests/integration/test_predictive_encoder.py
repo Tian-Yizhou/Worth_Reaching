@@ -202,3 +202,33 @@ def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
             tmp_path / "missing",
             outcomes=outcomes,
         )
+
+
+def test_equivalent_pairs_across_episodes_cover_what_never_changes_within_one():
+    np = pytest.importorskip("numpy")
+    from worth_reaching.data.trajectory_windows import ContinuousTrajectories
+    from worth_reaching.models.continuous_completion import label_equivalents
+
+    # Feature 0 decides success; feature 1 is constant within an episode and ignored.
+    rng = np.random.default_rng(0)
+    episodes, length = 40, 25
+    decisive = rng.integers(0, 3, (episodes, length)).astype(np.float32)
+    ignored = np.repeat(rng.normal(size=(episodes, 1)), length, 1).astype(np.float32)
+    archive = ContinuousTrajectories(
+        np.stack([decisive, ignored], -1).reshape(-1, 2),
+        np.zeros((episodes * length, 1), np.float32),
+        np.arange(length - 1, episodes * length, length),
+    )
+
+    def reached(states, goals):
+        return states[:, 0] == goals[:, 0]
+
+    within = label_equivalents(archive, reached, 5000, rng=np.random.default_rng(1))
+    assert (within[0][:, 1] == within[1][:, 1]).all()
+    first, second = label_equivalents(
+        archive, reached, 5000, rng=np.random.default_rng(1), across=50000
+    )
+    assert reached(first, second).all() and reached(second, first).all()
+    differ = first[:, 1] != second[:, 1]
+    # Capped at as many pairs across episodes as within them.
+    assert 0 < differ.sum() <= len(within[0]) and len(first) <= 2 * len(within[0])

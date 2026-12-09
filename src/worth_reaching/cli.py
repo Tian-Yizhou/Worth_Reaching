@@ -10,6 +10,7 @@ from worth_reaching.recipes import (
     add_abstraction_arguments,
     add_option_arguments,
     completion_recipe,
+    region_executor,
 )
 from worth_reaching.tasks.budget_routes.cli import (
     register_commands as register_budget_routes,
@@ -168,6 +169,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         train_tasks=tuple(dict.fromkeys(args.train_task)) if args.train_task else None,
         arm_names=tuple(args.arms) if args.arms else None,
         abstraction=abstraction(args),
+        region_executor=region_executor(args),
     )
 
 

@@ -3,6 +3,7 @@
 import argparse
 import tomllib
 from dataclasses import fields, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -166,6 +167,13 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         default=1.0,
         help="Value change, in spreads, that triggers a switch or new candidates",
     )
+    parser.add_argument(
+        "--arrival",
+        type=float,
+        default=None,
+        help="Decide anew once the world model's outcome head gives at least this "
+        "probability that the current subgoal has been reached (needs --abstract)",
+    )
 
 
 def abstraction(args: argparse.Namespace):
@@ -178,6 +186,18 @@ def abstraction(args: argparse.Namespace):
         invariance_weight=args.invariance_weight,
         outcome_pairs=args.abstract_outcome_pairs,
         equivalent_draws=args.abstract_outcome_pairs,
+        across_draws=args.abstract_across_draws,
+    )
+
+
+def region_executor(args: argparse.Namespace):
+    """The region executor's settings, or None without --region-executor."""
+    if not args.region_executor:
+        return None
+    from worth_reaching.evaluation.abstraction import RegionExecutorConfig
+
+    return RegionExecutorConfig(
+        updates=args.region_executor_updates, source=args.region_executor_from
     )
 
 
@@ -201,4 +221,28 @@ def add_abstraction_arguments(command) -> None:
         default=2_000_000,
         help="Labeled outcome pairs (and drawn equivalent pairs) for the abstract "
         "encoder",
+    )
+    command.add_argument(
+        "--abstract-across-draws",
+        type=int,
+        default=20_000_000,
+        help="Pairs of any two archive states drawn to find more that the success "
+        "test cannot tell apart, across episodes (0: same-episode pairs only)",
+    )
+    command.add_argument(
+        "--region-executor",
+        action="store_true",
+        help="With --abstract, pursue abstract subgoals and the goal with an executor "
+        "of abstract goals instead of following generated paths",
+    )
+    command.add_argument(
+        "--region-executor-updates",
+        type=int,
+        default=1_000_000,
+        help="Updates of the region executor when it is trained here",
+    )
+    command.add_argument(
+        "--region-executor-from",
+        type=Path,
+        help="Reuse the region executor saved in this directory",
     )

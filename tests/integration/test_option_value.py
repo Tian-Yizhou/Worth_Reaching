@@ -883,3 +883,33 @@ def test_restored_decisions_also_try_the_candidates_a_maximum_would_pick():
     assert [a.landings[0].tolist() for a in attempts] == [[5.0], [0.0]]
     assert used == 4 + 3 + 2
     assert not any(a.chosen[0] for a in attempts)
+
+
+def test_arrival_ends_a_subgoal_the_outcome_head_judges_reached():
+    np = pytest.importorskip("numpy")
+    from types import SimpleNamespace
+
+    from worth_reaching.planning.options import (
+        Option,
+        OptionPlanner,
+        PlannerConfig,
+        Selected,
+    )
+
+    def arrival(states, latent, budget):
+        return np.array([0.9 if latent[0] > 0 else 0.1])
+
+    completion = SimpleNamespace(
+        config=SimpleNamespace(history=2), reach=object(), arrival=arrival
+    )
+    config = PlannerConfig(arrival=0.5, interrupt=False)
+    planner = OptionPlanner(completion, None, None, 0, 100, config, action_size=1)
+    state = np.zeros(1, np.float32)
+    for latent, goal, trigger in ((1.0, False, "arrival"), (-1.0, False, None),
+                                  (1.0, True, None)):  # fmt: skip
+        option = Option(np.full(1, latent, np.float32), 50, 0, goal=goal)
+        planner.current = Selected(option, 0.0, 0.0)
+        assert planner._trigger(state, state, 100) == trigger
+    completion.reach = None
+    with pytest.raises(ValueError, match="outcome head"):
+        OptionPlanner(completion, None, None, 0, 100, config, action_size=1)

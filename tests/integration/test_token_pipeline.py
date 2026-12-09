@@ -158,6 +158,45 @@ def test_scene_two_modules_plan_with_an_abstract_world_model(tmp_path):
             "--online-episodes", 1, *values, *common,
         )  # fmt: skip
 
+    # The region executor replaces the path model: trained here on the kept abstract
+    # world model, then reused with the values.
+    region = tmp_path / "region"
+    pursuit = ("--goal-head", "--continuation", "policy", "--trial-share", 1,
+               "--trial-candidates", 2, "--online-rounds", 1, "--online-episodes", 1,
+               "--online-updates", 2)  # fmt: skip
+    _run(
+        "scene-options", "--regions", regions, "--out", region, "--offline-from",
+        options, "--abstract", "--region-executor", "--region-executor-updates", 2,
+        "--arrival", 0.5, *pursuit, *values, *common,
+    )  # fmt: skip
+    manifest = json.loads((region / "manifest.json").read_text())
+    assert manifest["region_executor"]["config"]["updates"] == 2
+    assert (
+        manifest["region_executor"]["goal_size"]
+        == (manifest["abstraction"]["abstract"]["latent_size"])
+    )
+    assert manifest["planner"]["arrival"] == 0.5
+    summary = json.loads((region / "summary.json").read_text())
+    assert summary["rounds"][0]["trial_environment_steps"] > 0
+    _run(
+        "scene-options", "--regions", regions, "--out", tmp_path / "region-again",
+        "--trained", region, "--abstract", "--region-executor", *pursuit, *values,
+        *common,
+    )  # fmt: skip
+    _run(
+        "scene-options", "--regions", regions, "--out", tmp_path / "region-from",
+        "--offline-from", options, "--abstract", "--region-executor",
+        "--region-executor-from", region, *pursuit, *values, *common,
+    )  # fmt: skip
+    assert json.loads((tmp_path / "region-from" / "manifest.json").read_text())[
+        "region_executor"
+    ]["run"] == str(region)
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(
+            "scene-options", "--regions", regions, "--out", tmp_path / "no-region",
+            "--trained", region, "--abstract", *pursuit, *values, *common,
+        )  # fmt: skip
+
 
 def test_token_options_trains_all_stages_and_plans_in_babyai(tmp_path):
     pytest.importorskip("minigrid")

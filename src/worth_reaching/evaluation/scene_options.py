@@ -37,10 +37,16 @@ from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.evaluation import options as shared
 from worth_reaching.evaluation.abstraction import (
     AbstractConfig,
+    RegionExecutorConfig,
     earlier_abstraction,
+    earlier_region_executor,
     fit_abstraction,
+    fit_region_executor,
     load_abstraction,
+    load_region_executor,
+    region_entry,
     save_abstraction,
+    save_region_executor,
 )
 from worth_reaching.evaluation.options import (
     OFFLINE,
@@ -329,6 +335,7 @@ def run(
     train_tasks: tuple[int, ...] | None = None,
     arm_names: tuple[str, ...] | None = None,
     abstraction: AbstractConfig | None = None,
+    region_executor: RegionExecutorConfig | None = None,
 ) -> dict:
     """Fit, correct and evaluate the values, or evaluate those of `trained`.
 
@@ -339,6 +346,9 @@ def run(
     The online rounds play `train_tasks` (default: the evaluated `tasks`).
     `arm_names` evaluates only those arms. `abstraction` adds the abstract world
     model and the path model, trained here or kept from the reused run.
+    `region_executor` (with `abstraction`) replaces the path model and the latent
+    executor with an executor of abstract goals, trained here, taken from its
+    `source`, or kept from the reused run.
     """
     train_tasks = tasks if train_tasks is None else train_tasks
     if sum(run is not None for run in (trained, offline_from, online_from)) > 1:
@@ -370,6 +380,16 @@ def run(
     limit = SCENE.action_limit
     source = trained or offline_from or online_from
     abstract_entry = earlier_abstraction(source, abstraction is not None)
+    # The offline value does not depend on the executor; the online one does.
+    executor_entry = earlier_region_executor(
+        trained or online_from, region_executor is not None
+    )
+    if executor_entry is None and region_executor is not None and offline_from:
+        executor_entry = json.loads((offline_from / "manifest.json").read_text()).get(
+            "region_executor"
+        )
+    if region_executor is not None and abstraction is None:
+        raise ValueError("A region executor pursues abstract goals: use --abstract")
     out.mkdir(parents=True, exist_ok=False)
     path_model = None
     if abstract_entry is not None:
@@ -392,6 +412,26 @@ def run(
             out / "checkpoints",
         )
         abstract_entry = save_abstraction(out, completion, path_model, abstraction)
+    if region_executor is not None:
+        if executor_entry is None and region_executor.source is not None:
+            executor_entry = region_entry(region_executor.source)
+        if executor_entry is None:
+            trained_executor = fit_region_executor(
+                train,
+                completion,
+                replace(latent_executor.config, updates=region_executor.updates),
+                scene_success,
+                seed=completion.config.seed,
+                out=out / "checkpoints" / "region-executor",
+            )
+            executor_entry = save_region_executor(
+                out,
+                trained_executor,
+                (SCENE.observation_size, completion.config.latent_size, ACTION_SIZE),
+                abstract_entry,
+            )
+        latent_executor = load_region_executor(executor_entry, abstract_entry)
+        path_model = None
     model = completion.config
     windows = validation.sample_windows(
         np.random.default_rng(801),
@@ -540,6 +580,7 @@ def run(
             "offline_from": str(offline_from) if offline_from else None,
             "online_from": str(online_from) if online_from else None,
             "abstraction": abstract_entry,
+            "region_executor": executor_entry,
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,

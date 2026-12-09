@@ -31,6 +31,10 @@ With a `follower` (`planning/paths.py`), the completion and the value work in th
 abstract latent, and the executor no longer pursues a chosen subgoal itself: the
 follower generates a path to it in the full latent, and the executor pursues the
 path's waypoints in turn. The goal is pursued by its full encoding.
+
+With `arrival`, a subgoal also ends when the completion's outcome head judges it
+reached: an abstract subgoal is a region, which the executor may pass through before
+its duration is spent.
 """
 
 from collections import deque
@@ -83,6 +87,9 @@ class PlannerConfig:
     snap: bool = False
     """Replace each sampled latent with the nearest encoded archive state in the
     planner's bank."""
+    arrival: float | None = None
+    """Decide anew once the completion's outcome head gives at least this probability
+    that the current subgoal has been reached; needs a completion with that head."""
 
     def __post_init__(self) -> None:
         if (
@@ -96,6 +103,7 @@ class PlannerConfig:
             or not all(0 < fraction <= 1 for fraction in self.proposal_budgets)
             or not 0 <= self.explore <= 1
             or (self.floor and not (self.subgoals and self.goal_candidate))
+            or (self.arrival is not None and not 0 < self.arrival < 1)
         ):
             raise ValueError(
                 "Use a non-negative time cost and margin, positive samples, at "
@@ -165,6 +173,8 @@ class OptionPlanner:
         `follower` is a `PathFollower` when subgoals live in an abstract latent."""
         if config.snap and (bank is None or not len(bank)):
             raise ValueError("Snapping candidates needs a bank of encoded states")
+        if config.arrival is not None and getattr(completion, "reach", None) is None:
+            raise ValueError("Judging arrival needs a completion with an outcome head")
         self.completion, self.value, self.act_latent = completion, value, act_latent
         self.bank = bank
         self.key, self.limit, self.config = key, limit, config
@@ -239,6 +249,14 @@ class OptionPlanner:
                 self._log_commit_end(state, target, remaining)
             return "duration"
         config = self.config
+        if (
+            config.arrival is not None
+            and not option.goal
+            and not self._committed()
+            and float(self.completion.arrival(state[None], option.latent, 1.0)[0])
+            >= config.arrival
+        ):
+            return "arrival"
         if not config.interrupt or self._committed():
             return None
         if config.surprise is not None:

@@ -420,7 +420,10 @@ def settings(args: argparse.Namespace) -> dict:
             direct_first=args.direct_first,
         ),
         "planner": PlannerConfig(
-            samples=args.samples, risk=args.risk, margin=args.margin
+            samples=args.samples,
+            risk=args.risk,
+            margin=args.margin,
+            arrival=args.arrival,
         ),
         "fast_budgets": tuple(args.fast_budgets),
         "eval_costs": tuple(args.eval_costs),

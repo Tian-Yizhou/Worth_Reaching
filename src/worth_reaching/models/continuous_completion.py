@@ -639,21 +639,38 @@ def label_equivalents(
     draws: int,
     *,
     rng: np.random.Generator,
+    across: int = 0,
     chunk: int = 65536,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pairs of distinct states of one episode that the success test cannot tell
-    apart, each the other's goal, from `draws` random same-episode pairs."""
+    """Pairs of distinct states that the success test cannot tell apart, each the
+    other's goal: from `draws` random same-episode pairs and `across` random pairs of
+    any two archive states.
+
+    Within an episode, what the test ignores but rarely changes while it holds (in
+    Scene, the cube's orientation) never differs between the two states; pairs across
+    episodes make the invariance cover it. They are capped at the number found within
+    episodes."""
     lengths = archive.episode_lengths
     begins = archive.ends - lengths
     episodes = rng.choice(np.flatnonzero(lengths >= 1), size=draws)
     first = rng.integers(begins[episodes], archive.ends[episodes] + 1)
     second = rng.integers(begins[episodes], archive.ends[episodes] + 1)
-    observations, keep = archive.observations, np.zeros(draws, dtype=bool)
-    for begin in range(0, draws, chunk):
+    observations = archive.observations
+    if across:
+        first = np.concatenate((first, rng.integers(len(observations), size=across)))
+        second = np.concatenate((second, rng.integers(len(observations), size=across)))
+    keep = np.zeros(len(first), dtype=bool)
+    for begin in range(0, len(first), chunk):
         part = slice(begin, begin + chunk)
         a, b = observations[first[part]], observations[second[part]]
         keep[part] = reached(a, b) & reached(b, a)
     keep &= first != second
+    if across:
+        # Where most states pass together (a test that ignores most of the state),
+        # keep no more pairs across episodes than within them.
+        within, rows = int(keep[:draws].sum()), np.flatnonzero(keep[draws:]) + draws
+        if len(rows) > within:
+            keep[rng.choice(rows, len(rows) - within, replace=False)] = False
     return observations[first[keep]], observations[second[keep]]
 
 
