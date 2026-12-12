@@ -26,6 +26,17 @@ Two settings change where candidates come from and when the goal may be left:
   no part in choosing it, exceeds `margin` times its spread. Choosing the best of many
   noisy values otherwise favours overrated candidates, and direct pursuit of the goal
   should be the floor of the planner.
+
+With a `follower`, the completion and the value work in the abstract latent, and the
+executor no longer pursues a chosen subgoal itself: the follower makes an executor for
+each subgoal when it is selected. `planning/paths.py` generates a path in the full
+latent whose waypoints the latent executor pursues in turn; `planning/realization.py`
+realizes the subgoal as a trajectory in the state space, which a tracker follows. The
+goal is pursued by its full encoding.
+
+With `arrival`, a subgoal also ends when the completion's outcome head judges it
+reached: an abstract subgoal is a region, which the executor may pass through before
+its duration is spent.
 """
 
 from collections import deque
@@ -78,6 +89,9 @@ class PlannerConfig:
     snap: bool = False
     """Replace each sampled latent with the nearest encoded archive state in the
     planner's bank."""
+    arrival: float | None = None
+    """Decide anew once the completion's outcome head gives at least this probability
+    that the current subgoal has been reached; needs a completion with that head."""
 
     def __post_init__(self) -> None:
         if (
@@ -91,6 +105,7 @@ class PlannerConfig:
             or not all(0 < fraction <= 1 for fraction in self.proposal_budgets)
             or not 0 <= self.explore <= 1
             or (self.floor and not (self.subgoals and self.goal_candidate))
+            or (self.arrival is not None and not 0 < self.arrival < 1)
         ):
             raise ValueError(
                 "Use a non-negative time cost and margin, positive samples, at "
@@ -109,6 +124,9 @@ class Option:
     """Predicted latents at earlier offsets, as (step, latent)."""
     source: int = -1
     """The proposal budget that produced the candidate; -1 for the terminal goal."""
+    pursue: Callable[..., np.ndarray] | None = None
+    """With a follower: the executor made for this subgoal when it was last selected,
+    called as `pursue(observation, None)` once per action."""
 
 
 @dataclass(slots=True)
@@ -151,10 +169,14 @@ class OptionPlanner:
         *,
         action_size: int,
         bank: np.ndarray | None = None,
+        follower=None,
     ):
-        """`bank` holds encoded archive states, shape (states, latent), for `snap`."""
+        """`bank` holds encoded archive states, shape (states, latent), for `snap`.
+        `follower` is a `PathFollower` when subgoals live in an abstract latent."""
         if config.snap and (bank is None or not len(bank)):
             raise ValueError("Snapping candidates needs a bank of encoded states")
+        if config.arrival is not None and getattr(completion, "reach", None) is None:
+            raise ValueError("Judging arrival needs a completion with an outcome head")
         self.completion, self.value, self.act_latent = completion, value, act_latent
         self.bank = bank
         self.key, self.limit, self.config = key, limit, config
@@ -166,6 +188,9 @@ class OptionPlanner:
         self.ranked: np.ndarray | None = None
         """The utility of each cached candidate at the latest decision."""
         self.start_latent: np.ndarray | None = None
+        self.follower = follower
+        self.goal_latent: np.ndarray | None = None
+        """The goal's full encoding, for the executor, with a follower."""
         self.log = PlannerLog()
 
     def encode(self, observation: np.ndarray) -> np.ndarray:
@@ -181,12 +206,31 @@ class OptionPlanner:
         if trigger is not None:
             self.log.triggers[trigger] = self.log.triggers.get(trigger, 0) + 1
             self._decide(observation, goal, state, target, remaining, trigger)
-        action = np.asarray(
-            self.act_latent(observation, self.current.option.latent), dtype=np.float32
-        )
+        action = np.asarray(self._act(observation, goal), dtype=np.float32)
         self.last_action = action
         self.step += 1
         return action
+
+    def _act(self, observation: np.ndarray, goal: np.ndarray) -> np.ndarray:
+        option = self.current.option
+        if self.follower is None:
+            return self.act_latent(observation, option.latent)
+        if option.goal:
+            if self.goal_latent is None:
+                self.goal_latent = self.follower.encode(goal)
+            return self.act_latent(observation, self.goal_latent)
+        return option.pursue(observation, None)
+
+    def _follow(self, option: Option) -> None:
+        """Make the executor of a newly selected subgoal, with a follower."""
+        if self.follower is None or option.goal:
+            return
+        option.pursue = self.follower.pursuer(
+            list(self.history),
+            option.latent,
+            option.duration,
+            stream_seed(self.key, self.step, 3),
+        )
 
     def _left(self, option: Option, remaining: int) -> int:
         if option.goal:
@@ -203,6 +247,14 @@ class OptionPlanner:
                 self._log_commit_end(state, target, remaining)
             return "duration"
         config = self.config
+        if (
+            config.arrival is not None
+            and not option.goal
+            and not self._committed()
+            and float(self.completion.arrival(state[None], option.latent, 1.0)[0])
+            >= config.arrival
+        ):
+            return "arrival"
         if not config.interrupt or self._committed():
             return None
         if config.surprise is not None:
@@ -238,6 +290,7 @@ class OptionPlanner:
                 }
             )
             self.current = Selected(chosen, float(utility[best]), float(spread[best]))
+            self._follow(chosen)
             self.log.switches += 1
             self.log.pursued.append((self.step, chosen.latent, chosen.duration, True))
         return None
@@ -327,6 +380,7 @@ class OptionPlanner:
         self.current = Selected(
             chosen, float(utility[best]), float(heads[:, best].std())
         )
+        self._follow(chosen)
         self.cache, self.ranked = options, utility
         by_value = best == greedy and len(options) > 1
         self.log.pursued.append((self.step, chosen.latent, chosen.duration, by_value))

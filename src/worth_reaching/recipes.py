@@ -3,6 +3,7 @@
 import argparse
 import tomllib
 from dataclasses import fields, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -165,4 +166,135 @@ def add_option_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=1.0,
         help="Value change, in spreads, that triggers a switch or new candidates",
+    )
+    parser.add_argument(
+        "--arrival",
+        type=float,
+        default=None,
+        help="Decide anew once the world model's outcome head gives at least this "
+        "probability that the current subgoal has been reached (needs --abstract)",
+    )
+
+
+def abstraction(args: argparse.Namespace):
+    """The abstract world model's settings, or None without --abstract."""
+    if not args.abstract:
+        return None
+    from worth_reaching.evaluation.abstraction import AbstractConfig
+
+    return AbstractConfig(
+        invariance_weight=args.invariance_weight,
+        outcome_pairs=args.abstract_outcome_pairs,
+        equivalent_draws=args.abstract_outcome_pairs,
+        across_draws=args.abstract_across_draws,
+        source=args.abstract_from,
+    )
+
+
+def realize(args: argparse.Namespace):
+    """The realizer's settings, or None without --realize."""
+    if not args.realize:
+        return None
+    from worth_reaching.evaluation.realization import RealizeConfig
+    from worth_reaching.models.realization import RealizationConfig, TrackerConfig
+
+    return RealizeConfig(
+        realization=RealizationConfig(updates=args.realize_flow_updates),
+        tracker=TrackerConfig(updates=args.realize_tracker_updates),
+        replan=args.realize_replan or None,
+        source=args.realize_from,
+    )
+
+
+def region_executor(args: argparse.Namespace):
+    """The region executor's settings, or None without --region-executor."""
+    if not args.region_executor:
+        return None
+    from worth_reaching.evaluation.abstraction import RegionExecutorConfig
+
+    return RegionExecutorConfig(
+        updates=args.region_executor_updates, source=args.region_executor_from
+    )
+
+
+def add_abstraction_arguments(command) -> None:
+    command.add_argument(
+        "--abstract",
+        action="store_true",
+        help="Add an abstract world model for subgoals and values and a path model "
+        "the executor follows to each chosen subgoal (trained here, or kept from the "
+        "reused run)",
+    )
+    command.add_argument(
+        "--invariance-weight",
+        type=float,
+        default=10.0,
+        help="Weight pulling together states the success test cannot tell apart",
+    )
+    command.add_argument(
+        "--abstract-outcome-pairs",
+        type=int,
+        default=2_000_000,
+        help="Labeled outcome pairs (and drawn equivalent pairs) for the abstract "
+        "encoder",
+    )
+    command.add_argument(
+        "--abstract-across-draws",
+        type=int,
+        default=20_000_000,
+        help="Pairs of any two archive states drawn to find more that the success "
+        "test cannot tell apart, across episodes (0: same-episode pairs only)",
+    )
+    command.add_argument(
+        "--abstract-from",
+        type=Path,
+        help="Reuse the abstract world model in this directory's world-models.pt, "
+        "trained on the same full model with the same settings",
+    )
+    command.add_argument(
+        "--realize",
+        action="store_true",
+        help="With --abstract, realize each chosen subgoal as a trajectory in the "
+        "state space and follow it with a tracker, instead of following a latent path",
+    )
+    command.add_argument(
+        "--realize-from",
+        type=Path,
+        help="Reuse the realization model and tracker saved in this directory",
+    )
+    command.add_argument(
+        "--realize-flow-updates",
+        type=int,
+        default=100_000,
+        help="Updates of the realization model when it is trained here",
+    )
+    command.add_argument(
+        "--realize-tracker-updates",
+        type=int,
+        default=100_000,
+        help="Updates of the tracker when it is trained here",
+    )
+    command.add_argument(
+        "--realize-replan",
+        type=int,
+        default=16,
+        help="Realize the trajectory again from the current state every this many "
+        "steps (0: never)",
+    )
+    command.add_argument(
+        "--region-executor",
+        action="store_true",
+        help="With --abstract, pursue abstract subgoals and the goal with an executor "
+        "of abstract goals instead of following generated paths",
+    )
+    command.add_argument(
+        "--region-executor-updates",
+        type=int,
+        default=1_000_000,
+        help="Updates of the region executor when it is trained here",
+    )
+    command.add_argument(
+        "--region-executor-from",
+        type=Path,
+        help="Reuse the region executor saved in this directory",
     )

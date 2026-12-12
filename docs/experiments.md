@@ -406,7 +406,7 @@ The arms and modes match Maze2D. The observation arms hand decoded states or reg
 
 ### Plan with latent options in Scene, with the Transformer backbone
 
-`configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#transformer-backbone)). Pool latent goals and value inputs by their slots:
+`configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#modules)). Pool latent goals and value inputs by their slots:
 
 ```bash
 uv run wr scene-regions --executor results/scene-executor-dev.v8X3cF/seed-7 \
@@ -425,6 +425,70 @@ uv run --no-sync wr scene-options --regions "$regions_run/seed-7" --out "$run_di
 ```
 
 The value, online and planner options match `pointmaze-options`. The default tasks are 2 to 5 with 20 development resets each. There is no oracle, so the arms are `direct`, `direct_latent`, both values with and without faster routes, and the three ablations. `summary.json` reports every arm overall and by task. `--trained` reuses both values of an earlier run with the same value recipe and world model, and `--offline-from` reuses only the offline value and repeats the online correction. To measure transfer to new tasks, `--train-task` (repeatable) plays the online rounds on other tasks than the evaluated `--task`s, and `--online-from RUN` keeps that run's offline value and continues its online value with new rounds, without its attempts, so a correction on some tasks can be carried to others with a given number of resets. A smoke run uses `--task 2 --eval-repeats 1 --value-updates 2 --value-options 64 --samples 2 --online-rounds 1 --online-episodes 2 --online-updates 2`.
+
+### Plan with two modules
+
+`--abstract`, in `scene-options` and `token-options`, keeps the full world model and the latent-goal executor (of `--regions`, or of `--world-model` with `--reuse-executor`) and adds two models ([architecture](model_architecture.md#two-modules)): an abstract world model whose encoder is also trained for invariance between states the success test cannot tell apart (`--invariance-weight`, default 10; `--abstract-outcome-pairs`, default 2,000,000), and a path model that generates full-latent paths to a goal given in the abstract latent. Values, candidates and the goal are then abstract latents, and the executor follows the path to each chosen subgoal; the goal is still pursued by its full encoding, so `direct_latent` replays the one-module run. Both models are saved in `world-models.pt` and recorded under `abstraction` in the manifest; `--trained`, `--offline-from` and `--online-from` reuse them and need `--abstract` exactly when the reused run has them.
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 --abstract \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --out results/scene-two-modules
+```
+
+Training both models in Scene adds about two to three hours to a run.
+
+`--abstract-across-draws` (default 20,000,000) adds invariance pairs of any two archive states the success test cannot tell apart, kept up to the number of within-episode pairs, so the abstract latent also ignores what never changes within an episode (in Scene, the cube's orientation); 0 keeps within-episode pairs only. `--region-executor` (Scene) replaces the path model and the latent executor with a GCIVL executor on abstract goals, trained after the abstract world model (`--region-executor-updates`, default 1,000,000, about 12 hours in Scene) or reused with `--region-executor-from DIR` when DIR holds `region-executor.json` for the same abstract world model. `--arrival p` ends a sampled subgoal when the abstract outcome head judges it reached with probability at least `p`. The path model and the region executor are ablations of the method's state-space realization ([method](latent-subgoal-research.md#the-method)).
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 \
+  --offline-from results/scene-two-modules --abstract --region-executor --arrival 0.9 \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --online-rounds 0 \
+  --out results/scene-region-executor
+```
+
+`--realize` (Scene, with `--abstract`) realizes each chosen subgoal in the state space: a flow generates 16 keyframes from the current state into the region, and a tracker moves toward the next keyframe, regenerating every `--realize-replan` steps (default 16; 0 never). The goal is still pursued by the latent-goal executor from its full encoding. No path model is trained. The realization model and tracker are trained after the abstract world model (`--realize-flow-updates`, `--realize-tracker-updates`, default 100,000 each, about 1.5 hours in Scene) or reused with `--realize-from DIR` when DIR holds `realizer.json` for the same abstract world model. `--abstract-from DIR` reuses the abstract world model in `DIR/world-models.pt`, trained on the same full model with the same settings, in a run that fits its own values.
+
+```bash
+uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 \
+  --abstract --abstract-from results/region-across.oqbqoH \
+  --realize --realize-from results/realization.ElY7yD \
+  --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --online-rounds 0 \
+  --out results/scene-realize
+```
+### Evaluate the method on the Scene test split
+
+The method's frozen Scene configuration chains four runs per training seed, each on one GPU. It uses the abstract world model, realization, the goal head, policy iteration, restored trials during training, and three online rounds on Tasks 2 to 5. Times are for one RTX 2080 Ti. [Method](latent-subgoal-research.md#the-method)
+
+```bash
+S=1; run=results/scene-seed-$S
+uv run --no-sync wr scene-executor --seed $S --updates 1000000 --eval-repeats 20 \
+  --out $run/executor                                                     # about 5 hours
+uv run --no-sync wr scene-regions --seed $S --executor $run/executor \
+  --config configs/scene/transformer.toml --region-updates 20000 --region-width 512 \
+  --region-batch-size 512 --latent-normalize-goals --latent-success task \
+  --latent-goal-slots 4 --task 4 --task 5 --eval-repeats 20 --out $run/regions   # about 15 hours
+method="--abstract --realize --goal-head --continuation policy --trial-share 0.2 \
+  --value-slots 4 --train-task 2 --train-task 3 --train-task 4 --train-task 5"
+uv run --no-sync wr scene-options --regions $run/regions $method --online-rounds 0 \
+  --task 1 --eval-repeats 1 --arms direct_latent --out $run/offline            # about 8 hours
+uv run --no-sync wr scene-options --regions $run/regions $method --offline-from $run/offline \
+  --online-rounds 3 --online-episodes 256 --task 1 --task 2 --task 3 --task 4 --task 5 \
+  --eval-split test --eval-repeats 100 --eval-workers 16 \
+  --arms direct direct_latent offline/fast_floor@0.001 online/fast@0.001 online/fast_floor@0.001 \
+  --out $run/test                                                         # about 6 hours
+```
+
+The third run trains the abstract world model, the realization model and tracker, and the offline value; its one-start evaluation only completes the run. The fourth reuses them, runs the online rounds and evaluates once on 100 test resets per official task. `offline/fast_floor@0.001` uses the offline value alone, the setting comparable with offline methods. The `online/` arms add the online rounds, whose environment steps, including restored trials, `summary.json` reports per round. To evaluate saved values again without training, pass `--trained RUN` with the same method flags.
+
+Evaluation follows OGBench's `impls/utils/evaluation.py`:
+
+- Episodes reset to the official `task_id` goals.
+- Success is the environment's `info['success']` at the last step.
+- Episodes end on success or at 750 actions.
+- The overall score is the unweighted mean over the five tasks.
+
+The resets are seeded from 83001 so that every arm plays the same starts. OGBench draws its resets unseeded from the same distribution. Report the five-task score as mean ± standard deviation over training seeds, as OGBench does.
+
 ### Compare native CPU and batched CUDA Scene evaluation
 
 `scene-evaluate` loads a completed `scene-latent` run and evaluates the frozen controller and planner. Use the same checkpoint, tasks, split, seeds and budgets for both backends. On Linux x86-64, add `--extra scene-warp` to the Scene install for CUDA physics.

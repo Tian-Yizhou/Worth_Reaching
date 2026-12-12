@@ -12,6 +12,19 @@ archive segments. States the success test cannot tell apart are pulled together,
 latent distance follows what decides success, with no hand-chosen features. A decoder
 is then fitted on the frozen encoder for diagnostics.
 
+Outcome supervision alone does not pull such states all the way together: it only asks
+that reachable pairs lie within a budget-dependent distance, and over training the
+encoder fills that margin with what the success test ignores (in Scene, the arm). With
+`invariance_weight`, the third term of VICReg is added: two states of one episode that
+the success test cannot tell apart are two views of one thing, and their squared latent
+distance is penalized. This trains the abstract encoder, the latent of subgoals and
+values.
+
+A completion with a `goal_codec` reads its goal through that frozen encoder instead of
+its own: the path model generates latents of its own (full) encoder toward a goal given
+as an abstract latent, so it can be asked for a path to a subgoal that exists only in
+the abstract latent (`route`).
+
 `backbone = "transformer"` replaces the MLPs with Transformers on tokenized
 observations (`models/transformer.py`): a token encoder pooled into latent slots, with
 masked latent prediction (context tokens dropped from the online encoder's input), a
@@ -61,8 +74,11 @@ LEGACY_RECIPE = {
     "outcome_weight": 10.0,
     "variance_weight": 1.0,
     "outcome_pairs": 200_000,
+    "invariance_weight": 0.0,
 }
 """Settings of runs saved before the encoder could be predictive."""
+LEGACY_COMPLETION = {"invariance_weight": 0.0}
+"""Settings of runs saved before the abstract encoder."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +110,11 @@ class CompletionConfig:
     """Weight of the variance-covariance regularizer in the predictive encoder's loss."""
     outcome_pairs: int = 200_000
     """Archive segments labeled with the success test for outcome supervision."""
+    invariance_weight: float = 0.0
+    """Weight of the invariance term in the predictive encoder's loss: the squared
+    latent distance between states of one episode that the success test cannot tell
+    apart. In Scene, 10 cut their distance relative to pairs it can tell apart from 0.44
+    to 0.06 at the same outcome AUC."""
     backbone: str = "mlp"
     """`mlp` (flat observations) or `transformer` (tokenized observations)."""
     tokenizer: str = ""
@@ -133,7 +154,10 @@ class CompletionConfig:
             )
             < 1
             or self.representation not in REPRESENTATIONS
-            or not min(self.outcome_weight, self.variance_weight) >= 0
+            or not min(
+                self.outcome_weight, self.variance_weight, self.invariance_weight
+            )
+            >= 0
             or not np.isfinite(self.learning_rate)
             or self.learning_rate <= 0
             or self.max_horizon <= self.queries
@@ -247,11 +271,17 @@ def _features(
     remaining: Tensor,
     offsets: Tensor,
     config: CompletionConfig,
+    goal_encode: Callable[[Tensor], Tensor] | None = None,
+    goal_latent: Tensor | None = None,
 ) -> Tensor:
-    """Predictor inputs from normalized observations and goals."""
+    """Predictor inputs from normalized observations and goals. The goal is encoded by
+    `goal_encode` (default `encode`), or given directly as `goal_latent`."""
     present = present.bool()
     history = encode(observations).masked_fill(~present[..., None], 0)
     actions = actions.masked_fill(~present[..., None], 0)
+    encoded_goal = (
+        goal_latent if goal_latent is not None else (goal_encode or encode)(goal)
+    )
     if config.backbone == "transformer":
         # The layout `SequencePredictor.unpack` reads: latents, actions and budget only.
         return torch.cat(
@@ -259,18 +289,20 @@ def _features(
                 history.flatten(1),
                 actions.flatten(1),
                 present.float(),
-                encode(goal),
+                encoded_goal,
                 remaining[:, None] / (config.max_action_budget or config.max_horizon),
                 offsets / config.max_horizon,
             ),
             dim=-1,
         )
+    if goal_latent is not None:
+        raise ValueError("The MLP predictor reads goal observations")
     return torch.cat(
         (
             history.flatten(1),
             actions.flatten(1),
             present.float(),
-            encode(goal),
+            encoded_goal,
             observations[:, -1, :2],
             goal[:, :2],
             remaining[:, None] / (config.max_action_budget or config.max_horizon),
@@ -299,10 +331,13 @@ def public_features(
     scale: np.ndarray,
     config: CompletionConfig,
     chunk: int = 512,
+    goal_codec: ObservationCodec | None = None,
 ) -> Tensor:
+    goal_encode = None if goal_codec is None else goal_codec.encode
+    modules = codec if goal_codec is None else nn.ModuleList((codec, goal_codec))
     return _chunked(
-        codec,
-        lambda *values: _features(codec.encode, *values, config),
+        modules,
+        lambda *values: _features(codec.encode, *values, config, goal_encode),
         _context_tensors(context, mean, scale),
         chunk,
     )
@@ -321,6 +356,12 @@ class LearnedCompletion:
     mean: np.ndarray
     scale: np.ndarray
     flow_scale: Tensor
+    goal_codec: ObservationCodec | None = None
+    """A frozen encoder that reads the goal instead of `codec`: the abstract encoder,
+    for a path model."""
+    reach: nn.Module | None = None
+    """The predictive encoder's budget function `f(b)`: the logit of reaching a goal
+    within `b` is `f(b) − ‖E(s) − E(g)‖`."""
 
     @classmethod
     def from_weights(
@@ -362,22 +403,80 @@ class LearnedCompletion:
             restore_weights(generator, values["flow"])
         restore_weights(codec, values["codec"])
         restore_weights(predictor, values["predictor"])
-        return cls(config, codec, predictor, generator, mean, scale, flow_scale)
+        goal_codec = reach = None
+        if "goal_codec" in values:
+            goal_codec = (
+                restore_weights(make_codec(config, mean.size), values["goal_codec"])
+                .requires_grad_(False)
+                .eval()
+            )
+        if "reach" in values:
+            reach = restore_weights(make_reach(), values["reach"]).requires_grad_(False)
+        return cls(
+            config,
+            codec,
+            predictor,
+            generator,
+            mean,
+            scale,
+            flow_scale,
+            goal_codec,
+            reach,
+        )
 
     @property
     def weights(self) -> dict:
-        return {
+        saved = {
             "codec": weights(self.codec),
             "predictor": weights(self.predictor),
             "flow": weights(self.flow),
         }
+        if self.goal_codec is not None:
+            saved["goal_codec"] = weights(self.goal_codec)
+        if self.reach is not None:
+            saved["reach"] = weights(self.reach)
+        return saved
 
     @torch.no_grad()
     def forecast(self, context: CompletionContext) -> tuple[Tensor, Tensor]:
         features = public_features(
-            self.codec, context, self.mean, self.scale, self.config
+            self.codec,
+            context,
+            self.mean,
+            self.scale,
+            self.config,
+            goal_codec=self.goal_codec,
         )
         return features, self.predictor(features)
+
+    @torch.no_grad()
+    def route(
+        self, context: CompletionContext, goal: np.ndarray, seed: int, samples: int = 1
+    ) -> np.ndarray:
+        """Sampled latent paths, shape (samples, queries, latent), toward a goal given
+        as a latent of `goal_codec`; the context's goal observation is ignored."""
+        tensors = _context_tensors(context, self.mean, self.scale)
+        features = _features(
+            self.codec.encode,
+            *tensors,
+            self.config,
+            goal_latent=tensor(np.asarray(goal, np.float32)[None]),
+        )
+        forecast = self.predictor(features)
+        return self._sample(features, forecast, seed, candidates=samples).numpy()[0]
+
+    @torch.no_grad()
+    def arrival(
+        self, states: np.ndarray, goal: np.ndarray, budget: float
+    ) -> np.ndarray:
+        """The probability, by the encoder's own outcome head, that each encoded state
+        reaches `goal` within `budget` actions."""
+        if self.reach is None:
+            raise ValueError("This completion kept no outcome head")
+        distance = np.linalg.norm(np.asarray(states) - goal, axis=-1)
+        scale = self.config.max_action_budget or self.config.max_horizon
+        bias = float(self.reach(tensor([[budget / scale]]))[0, 0])
+        return 1 / (1 + np.exp(distance - bias))
 
     @torch.no_grad()
     def encode_observations(
@@ -529,6 +628,52 @@ def label_outcomes(
     )
 
 
+def make_reach() -> nn.Module:
+    """The budget function of the outcome head."""
+    return mlp(1, 64, 1, layers=1)
+
+
+def label_equivalents(
+    archive: ContinuousTrajectories,
+    reached: Reached,
+    draws: int,
+    *,
+    rng: np.random.Generator,
+    across: int = 0,
+    chunk: int = 65536,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pairs of distinct states that the success test cannot tell apart, each the
+    other's goal: from `draws` random same-episode pairs and `across` random pairs of
+    any two archive states.
+
+    Within an episode, what the test ignores but rarely changes while it holds (in
+    Scene, the cube's orientation) never differs between the two states; pairs across
+    episodes make the invariance cover it. They are capped at the number found within
+    episodes."""
+    lengths = archive.episode_lengths
+    begins = archive.ends - lengths
+    episodes = rng.choice(np.flatnonzero(lengths >= 1), size=draws)
+    first = rng.integers(begins[episodes], archive.ends[episodes] + 1)
+    second = rng.integers(begins[episodes], archive.ends[episodes] + 1)
+    observations = archive.observations
+    if across:
+        first = np.concatenate((first, rng.integers(len(observations), size=across)))
+        second = np.concatenate((second, rng.integers(len(observations), size=across)))
+    keep = np.zeros(len(first), dtype=bool)
+    for begin in range(0, len(first), chunk):
+        part = slice(begin, begin + chunk)
+        a, b = observations[first[part]], observations[second[part]]
+        keep[part] = reached(a, b) & reached(b, a)
+    keep &= first != second
+    if across:
+        # Where most states pass together (a test that ignores most of the state),
+        # keep no more pairs across episodes than within them.
+        within, rows = int(keep[:draws].sum()), np.flatnonzero(keep[draws:]) + draws
+        if len(rows) > within:
+            keep[rng.choice(rows, len(rows) - within, replace=False)] = False
+    return observations[first[keep]], observations[second[keep]]
+
+
 class PredictiveEncoder(nn.Module):
     """Trains an encoder by latent prediction and outcome supervision."""
 
@@ -537,7 +682,7 @@ class PredictiveEncoder(nn.Module):
         self.encoder, self.config = encoder, config
         self.target = deepcopy(encoder).requires_grad_(False)
         self.predictor = make_predictor(feature_size, action_size, config, head=True)
-        self.budget = mlp(1, 64, 1, layers=1)
+        self.budget = make_reach()
 
     @torch.no_grad()
     def update_target(self, tau: float = 0.005) -> None:
@@ -571,8 +716,12 @@ def _rows(value: Tensor, rows: int) -> Tensor:
 
 
 def predictive_loss(model: PredictiveEncoder, batch):
-    *context, targets, states, goals, budgets, reached = batch
     config = model.config
+    pairs = ()
+    if config.invariance_weight:
+        *batch, first, second = batch
+        pairs = (model.encoder(first) - model.encoder(second),)
+    *context, targets, states, goals, budgets, reached = batch
     model.update_target()
     encode = model.encoder
     if config.backbone == "transformer" and config.transformer.token_mask:
@@ -595,6 +744,7 @@ def predictive_loss(model: PredictiveEncoder, batch):
         (model.predictor(features) - encoded, None),
         (_rows(config.variance_weight * regularizer, rows), None),
         ((config.outcome_weight * outcome).add(1e-8).sqrt(), None),
+        *((gap * config.invariance_weight**0.5, None) for gap in pairs),
     )
 
 
@@ -604,18 +754,25 @@ class PredictiveBatches:
     outcomes: tuple[Tensor, ...]
     batch_size: int
     seed: tuple[int, ...]
+    equivalents: tuple[Tensor, ...] = ()
 
     def __call__(self, step: int):
         rng = np.random.default_rng([*self.seed, step])
         rows = rng.integers(len(self.windows[0]), size=self.batch_size)
         pairs = rng.integers(len(self.outcomes[0]), size=self.batch_size)
+        same = (
+            rng.integers(len(self.equivalents[0]), size=self.batch_size)
+            if self.equivalents
+            else None
+        )
         return (
             *(value[rows] for value in self.windows),
             *(value[pairs] for value in self.outcomes),
+            *(value[same] for value in self.equivalents),
         )
 
 
-def _fit_codec(training, outcomes, mean, scale, config, out, resume):
+def _fit_codec(training, outcomes, mean, scale, config, out, resume, equivalents):
     targets = tensor((training.targets - mean) / scale)
     observations = targets.flatten(0, 1)
     torch.manual_seed(stream_seed(config.seed, 601))
@@ -630,9 +787,11 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
             learning_rate=config.learning_rate,
             out=out / "codec",
             resume=stage_resume(resume, "codec"),
-        )
+        ), None
     if outcomes is None:
         raise ValueError("A predictive encoder needs outcomes labeled by success")
+    if bool(config.invariance_weight) != (equivalents is not None):
+        raise ValueError("The invariance term needs equivalent pairs, and only it")
     windows = (*_context_tensors(training.context, mean, scale), targets)
     feature_size = _features(
         codec.encode, *(value[:1] for value in windows[:-1]), config
@@ -654,6 +813,9 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
             ),
             config.batch_size,
             (config.seed, 603),
+            ()
+            if equivalents is None
+            else tuple(tensor((value - mean) / scale) for value in equivalents),
         ),
         predictive_loss,
         steps=config.codec_updates,
@@ -662,6 +824,7 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
         resume=stage_resume(resume, "encoder"),
     )
     codec.encoder = trained.encoder.requires_grad_(False).eval()
+    reach = trained.budget.requires_grad_(False).eval()
     encoded = _chunked(codec, codec.encode, (observations,), 2048)
     # The decoder is fitted alone on the frozen encodings, for diagnostics.
     codec.decoder = train_stage(
@@ -673,7 +836,7 @@ def _fit_codec(training, outcomes, mean, scale, config, out, resume):
         out=out / "codec",
         resume=stage_resume(resume, "codec"),
     )
-    return codec.requires_grad_(False).eval()
+    return codec.requires_grad_(False).eval(), reach
 
 
 def fit(
@@ -685,16 +848,28 @@ def fit(
     out: Path,
     resume: Path | None = None,
     outcomes: Outcomes | None = None,
+    *,
+    equivalents: tuple[np.ndarray, np.ndarray] | None = None,
+    codec: ObservationCodec | None = None,
+    goal_codec: ObservationCodec | None = None,
 ) -> LearnedCompletion:
     """Train the encoder, then the predictor and the flow on its frozen encodings.
 
     A predictive encoder needs `outcomes`, archive segments labeled with the task's
-    success test (`label_outcomes`)."""
+    success test (`label_outcomes`), and with `invariance_weight` the `equivalents`
+    (`label_equivalents`). A given frozen `codec` is kept instead of training one. With
+    a `goal_codec`, the predictor reads the goal through it: a path model."""
     targets = tensor((training.targets - mean) / scale)
-    codec = _fit_codec(training, outcomes, mean, scale, config, out, resume)
-    features = public_features(codec, training.context, mean, scale, config)
+    reach = None
+    if codec is None:
+        codec, reach = _fit_codec(
+            training, outcomes, mean, scale, config, out, resume, equivalents
+        )
+    features = public_features(
+        codec, training.context, mean, scale, config, goal_codec=goal_codec
+    )
     validation_features = public_features(
-        codec, validation.context, mean, scale, config
+        codec, validation.context, mean, scale, config, goal_codec=goal_codec
     )
     encoded_targets = _chunked(codec, codec.encode, (targets,), 256)
     validation_targets = _chunked(
@@ -730,5 +905,5 @@ def fit(
         make=lambda size, condition: make_flow(size, condition, config),
     )
     return LearnedCompletion(
-        config, codec, predictor, generator, mean, scale, flow_scale
+        config, codec, predictor, generator, mean, scale, flow_scale, goal_codec, reach
     )

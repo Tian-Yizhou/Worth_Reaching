@@ -12,6 +12,14 @@ online value on new tasks.
 
 Each arm then plays the official development resets in closed loop. Scene has no
 privileged path planner, so direct execution is the only bound.
+
+With `abstraction`, the run keeps the scene-regions world model and executor and adds
+an abstract world model and a path model (`evaluation/abstraction.py`): the values,
+candidates and goal live in the abstract latent, and the executor follows a generated
+path to each chosen subgoal (`planning/paths.py`). With `realize` as well, no path
+model is trained: each chosen subgoal is realized as a trajectory in the state space,
+which a tracker follows (`evaluation/realization.py`), and the goal is pursued by the
+original latent-goal executor from its full encoding.
 """
 
 import gzip
@@ -30,11 +38,33 @@ import torch
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.evaluation import options as shared
+from worth_reaching.evaluation.abstraction import (
+    AbstractConfig,
+    RegionExecutorConfig,
+    earlier_abstraction,
+    earlier_region_executor,
+    fit_abstraction,
+    fit_region_executor,
+    load_abstraction,
+    load_region_executor,
+    region_entry,
+    reused_abstraction,
+    save_abstraction,
+    save_region_executor,
+)
 from worth_reaching.evaluation.options import (
     OFFLINE,
     ONLINE,
     OptionRunConfig,
     option_arms,
+)
+from worth_reaching.evaluation.realization import (
+    RealizeConfig,
+    earlier_realizer,
+    fit_realizer,
+    load_realizer,
+    realizer_entry,
+    save_realizer,
 )
 from worth_reaching.evaluation.scene_reachability import scene_success
 from worth_reaching.evaluation.scene_regions import load_executor
@@ -62,6 +92,7 @@ from worth_reaching.models.training import (
     weights,
 )
 from worth_reaching.planning.options import OptionPlanner, surprise_threshold
+from worth_reaching.planning.paths import PathFollower
 from worth_reaching.tasks.ogbench_manipulation.environment import Manipulation
 from worth_reaching.tasks.ogbench_manipulation.spec import (
     ACTION_SIZE,
@@ -172,9 +203,15 @@ def _start_worker(
     limit,
     online=None,
     bank=None,
+    path=None,
+    realizer=None,
 ):
     torch.set_num_threads(1)
+    follower = realizer
+    if follower is None and path is not None:
+        follower = PathFollower(path, latent_executor.act)
     _WORKER.update(
+        follower=follower,
         bank=bank,
         env=Manipulation(SCENE),
         completion=completion,
@@ -204,6 +241,7 @@ def _policy(arm: str, task: int, seed: int):
         setting,
         action_size=ACTION_SIZE,
         bank=worker["bank"],
+        follower=worker["follower"],
     )
 
 
@@ -254,6 +292,7 @@ def _play(batch: list[tuple[str, int, int]], collect: bool = False):
                 restore,
                 env.step,
                 _WORKER["latent_executor"].act,
+                _WORKER["follower"],
             )
             collected += more
             trials += tried
@@ -272,6 +311,8 @@ def _pool(
     limit,
     online=None,
     bank=None,
+    path=None,
+    realizer=None,
 ):
     return ProcessPoolExecutor(
         workers,
@@ -286,6 +327,8 @@ def _pool(
             limit,
             online,
             bank,
+            path,
+            realizer,
         ),
     )
 
@@ -309,6 +352,9 @@ def run(
     online_from: Path | None = None,
     train_tasks: tuple[int, ...] | None = None,
     arm_names: tuple[str, ...] | None = None,
+    abstraction: AbstractConfig | None = None,
+    region_executor: RegionExecutorConfig | None = None,
+    realize: RealizeConfig | None = None,
 ) -> dict:
     """Fit, correct and evaluate the values, or evaluate those of `trained`.
 
@@ -317,7 +363,13 @@ def run(
     `online_from` keeps an earlier run's offline value and continues its online
     value with new rounds, so a correction on some tasks can be carried to others.
     The online rounds play `train_tasks` (default: the evaluated `tasks`).
-    `arm_names` evaluates only those arms.
+    `arm_names` evaluates only those arms. `abstraction` adds the abstract world
+    model and the path model, trained here or kept from the reused run.
+    `region_executor` (with `abstraction`) replaces the path model and the latent
+    executor with an executor of abstract goals, trained here, taken from its
+    `source`, or kept from the reused run. `realize` (with `abstraction`) replaces
+    the path model with a realization model and tracker in the state space, trained
+    here, taken from its `source`, or kept from the reused run.
     """
     train_tasks = tasks if train_tasks is None else train_tasks
     if sum(run is not None for run in (trained, offline_from, online_from)) > 1:
@@ -346,8 +398,99 @@ def run(
     executor_run = Path(regions["executor_run"])
     executor, _ = load_executor(executor_run)
     regions_sha = sha256((regions_run / WEIGHTS_FILE).read_bytes()).hexdigest()
-    limit, model = SCENE.action_limit, completion.config
+    limit = SCENE.action_limit
+    source = trained or offline_from or online_from
+    abstract_entry = earlier_abstraction(source, abstraction is not None)
+    # The offline value does not depend on the executor; the online one does.
+    executor_entry = earlier_region_executor(
+        trained or online_from, region_executor is not None
+    )
+    if executor_entry is None and region_executor is not None and offline_from:
+        executor_entry = json.loads((offline_from / "manifest.json").read_text()).get(
+            "region_executor"
+        )
+    if region_executor is not None and abstraction is None:
+        raise ValueError("A region executor pursues abstract goals: use --abstract")
+    if realize is not None and (abstraction is None or region_executor is not None):
+        raise ValueError(
+            "Realize abstract subgoals: use --abstract, not a region executor"
+        )
+    realized = earlier_realizer(trained or online_from, realize is not None)
+    if realized is None and realize is not None and offline_from:
+        realized = json.loads((offline_from / "manifest.json").read_text()).get(
+            "realizer"
+        )
+    if abstraction is not None and abstraction.source is not None and source:
+        raise ValueError("A reused run keeps its own abstract world model")
+    replaced = realize is not None or region_executor is not None
     out.mkdir(parents=True, exist_ok=False)
+    full_completion, path_model, follower = completion, None, None
+    if abstract_entry is not None:
+        completion, path_model = load_abstraction(abstract_entry, completion)
+    elif abstraction is not None and abstraction.source is not None:
+        abstract_entry, completion, path_model = reused_abstraction(
+            completion, abstraction
+        )
+    elif abstraction is not None:
+        full = completion.config
+        settings = dict(
+            history=full.history, queries=full.queries, max_horizon=full.max_horizon
+        )
+        completion, path_model = fit_abstraction(
+            completion,
+            train.sample_windows(
+                np.random.default_rng([full.seed, 800]), full.windows, **settings
+            ),
+            validation.sample_windows(np.random.default_rng(801), 512, **settings),
+            train,
+            scene_success,
+            limit,
+            abstraction,
+            out / "checkpoints",
+            path=not replaced,
+        )
+        abstract_entry = save_abstraction(out, completion, path_model, abstraction)
+    if abstraction is not None and path_model is None and not replaced:
+        raise ValueError("The abstract world model has no path model to follow")
+    if region_executor is not None:
+        if executor_entry is None and region_executor.source is not None:
+            executor_entry = region_entry(region_executor.source)
+        if executor_entry is None:
+            trained_executor = fit_region_executor(
+                train,
+                completion,
+                replace(latent_executor.config, updates=region_executor.updates),
+                scene_success,
+                seed=completion.config.seed,
+                out=out / "checkpoints" / "region-executor",
+            )
+            executor_entry = save_region_executor(
+                out,
+                trained_executor,
+                (SCENE.observation_size, completion.config.latent_size, ACTION_SIZE),
+                abstract_entry,
+            )
+        latent_executor = load_region_executor(executor_entry, abstract_entry)
+        path_model = None
+    if realize is not None:
+        if realized is None and realize.source is not None:
+            realized = realizer_entry(realize.source)
+        if realized is None:
+            realization, tracker = fit_realizer(
+                train,
+                completion,
+                realize,
+                seed=completion.config.seed,
+                out=out / "checkpoints" / "realizer",
+            )
+            realized = save_realizer(
+                out / "realizer", realization, tracker, realize, abstract_entry
+            )
+        follower = load_realizer(
+            realized, abstract_entry, full_completion, realize.replan
+        )
+        path_model = None
+    model = completion.config
     windows = validation.sample_windows(
         np.random.default_rng(801),
         512,
@@ -409,6 +552,8 @@ def run(
                 collection,
                 limit,
                 config.online,
+                path=path_model,
+                realizer=follower,
             ) as pool:
                 results = list(pool.map(partial(_play, collect=True), shards))
             return (
@@ -493,6 +638,11 @@ def run(
             "trained_run": str(trained) if trained else None,
             "offline_from": str(offline_from) if offline_from else None,
             "online_from": str(online_from) if online_from else None,
+            "abstraction": abstract_entry,
+            "region_executor": executor_entry,
+            "realizer": None
+            if realized is None
+            else {**realized, "replan": realize.replan},
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,
@@ -530,6 +680,8 @@ def run(
         every,
         limit,
         bank=bank,
+        path=path_model,
+        realizer=follower,
     ) as pool:
         rows = [row for shard, *_ in pool.map(_play, shards) for row in shard]
     rows.sort(key=lambda row: (row["task"], row["arm"], row["seed"]))

@@ -5,7 +5,14 @@ import json
 from pathlib import Path
 
 from worth_reaching.compute import ComputeConfig
-from worth_reaching.recipes import add_option_arguments, completion_recipe
+from worth_reaching.recipes import (
+    abstraction,
+    add_abstraction_arguments,
+    add_option_arguments,
+    completion_recipe,
+    realize,
+    region_executor,
+)
 from worth_reaching.tasks.budget_routes.cli import (
     register_commands as register_budget_routes,
 )
@@ -162,6 +169,9 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         online_from=args.online_from,
         train_tasks=tuple(dict.fromkeys(args.train_task)) if args.train_task else None,
         arm_names=tuple(args.arms) if args.arms else None,
+        abstraction=abstraction(args),
+        region_executor=region_executor(args),
+        realize=realize(args),
     )
 
 
@@ -400,6 +410,7 @@ def main() -> None:
         "--arms", nargs="+", help="Evaluate only these arms, e.g. direct_latent"
     )
     add_option_arguments(scene_options)
+    add_abstraction_arguments(scene_options)
     scene_options.set_defaults(run=_scene_options, extra="ogbench")
     comparison = commands.add_parser(
         "attempt-compare", help="Fit and compare shared-bank selectors"
