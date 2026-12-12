@@ -406,7 +406,7 @@ The arms and modes match Maze2D. The observation arms hand decoded states or reg
 
 ### Plan with latent options in Scene, with the Transformer backbone
 
-`configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#transformer-backbone)). Pool latent goals and value inputs by their slots:
+`configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#modules)). Pool latent goals and value inputs by their slots:
 
 ```bash
 uv run wr scene-regions --executor results/scene-executor-dev.v8X3cF/seed-7 \
@@ -455,6 +455,40 @@ uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scen
   --goal-head --continuation policy --trial-share 0.2 --value-slots 4 --online-rounds 0 \
   --out results/scene-realize
 ```
+### Evaluate the method on the Scene test split
+
+The method's frozen Scene configuration chains four runs per training seed, each on one GPU. It uses the abstract world model, realization, the goal head, policy iteration, restored trials during training, and three online rounds on Tasks 2 to 5. Times are for one RTX 2080 Ti. [Method](latent-subgoal-research.md#the-method)
+
+```bash
+S=1; run=results/scene-seed-$S
+uv run --no-sync wr scene-executor --seed $S --updates 1000000 --eval-repeats 20 \
+  --out $run/executor                                                     # about 5 hours
+uv run --no-sync wr scene-regions --seed $S --executor $run/executor \
+  --config configs/scene/transformer.toml --region-updates 20000 --region-width 512 \
+  --region-batch-size 512 --latent-normalize-goals --latent-success task \
+  --latent-goal-slots 4 --task 4 --task 5 --eval-repeats 20 --out $run/regions   # about 15 hours
+method="--abstract --realize --goal-head --continuation policy --trial-share 0.2 \
+  --value-slots 4 --train-task 2 --train-task 3 --train-task 4 --train-task 5"
+uv run --no-sync wr scene-options --regions $run/regions $method --online-rounds 0 \
+  --task 1 --eval-repeats 1 --arms direct_latent --out $run/offline            # about 8 hours
+uv run --no-sync wr scene-options --regions $run/regions $method --offline-from $run/offline \
+  --online-rounds 3 --online-episodes 256 --task 1 --task 2 --task 3 --task 4 --task 5 \
+  --eval-split test --eval-repeats 100 --eval-workers 16 \
+  --arms direct direct_latent offline/fast_floor@0.001 online/fast@0.001 online/fast_floor@0.001 \
+  --out $run/test                                                         # about 6 hours
+```
+
+The third run trains the abstract world model, the realization model and tracker, and the offline value; its one-start evaluation only completes the run. The fourth reuses them, runs the online rounds and evaluates once on 100 test resets per official task. `offline/fast_floor@0.001` uses the offline value alone, the setting comparable with offline methods. The `online/` arms add the online rounds, whose environment steps, including restored trials, `summary.json` reports per round. To evaluate saved values again without training, pass `--trained RUN` with the same method flags.
+
+Evaluation follows OGBench's `impls/utils/evaluation.py`:
+
+- Episodes reset to the official `task_id` goals.
+- Success is the environment's `info['success']` at the last step.
+- Episodes end on success or at 750 actions.
+- The overall score is the unweighted mean over the five tasks.
+
+The resets are seeded from 83001 so that every arm plays the same starts. OGBench draws its resets unseeded from the same distribution. Report the five-task score as mean ± standard deviation over training seeds, as OGBench does.
+
 ### Compare native CPU and batched CUDA Scene evaluation
 
 `scene-evaluate` loads a completed `scene-latent` run and evaluates the frozen controller and planner. Use the same checkpoint, tasks, split, seeds and budgets for both backends. On Linux x86-64, add `--extra scene-warp` to the Scene install for CUDA physics.

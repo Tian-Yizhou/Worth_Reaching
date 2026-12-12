@@ -34,7 +34,7 @@ What to reach is decided in an abstract latent; how to reach it is generated in 
 | (4) State-space executor | With `--realize`: a tracker toward the next keyframe, regenerated every 16 steps; the goal is still pursued by the latent-goal executor |
 | (5) Revise and replan | Implemented: online correction (posterior, policy iteration, goal head, restored trials at training time), switching among cached candidates, `--arrival` |
 
-The rest of this page describes the code. The single-module planner (sections Figure to Planning loop) is the base. [Two modules](#two-modules) adds the abstract world model and two substitutes for parts 3 and 4 that did not work and are kept as ablations.
+The rest of this page describes the code. The single-module planner (sections Figure to Planning loop) is the base. [Two modules](#two-modules) adds the abstract world model and two substitutes for parts 3 and 4 that did not work and are kept as ablations. [Realization](#realization) gives parts 3 and 4 as they run in the method.
 
 ## Two modules
 
@@ -51,6 +51,20 @@ When the planner selects a sampled subgoal `(z_a, k)`, at a decision or by a swi
 **Region executor (ablation).** `--region-executor` replaces the path model and `π` with a latent-goal GCIVL whose goals are `E_a` encodings of archive states, rewarded by the task's success test (`--region-executor-updates`, default 1M; `--region-executor-from` reuses one trained on the same abstract world model). Every option, the goal included, is then pursued by its abstract latent. It reached proposed regions twice as often as a full-latent executor, but once `E_a` ignores the cube's orientation it no longer places the cube (Scene Task 4: 0.93 to 0.03): a region drops the cues a placement is learned from.
 
 **Arrival.** `--arrival p` ends a sampled subgoal when the outcome head of `E_a` gives probability at least `p` that the current state has reached it (budget 1); on held-out Scene pairs, `p = 0.9` has precision 0.90 and recall 0.89.
+
+## Realization
+
+With `--realize` (Scene), parts 3 and 4 of the method run in the real state space. This is the configuration frozen for the test split; the path model and the region executor above are not trained.
+
+| Model | Design | Trained on |
+|---|---|---|
+| Realization flow | A DiT with one token per keyframe (width 256, depth 4, 4 heads). It generates the displacements of 16 keyframes from the current state, at offsets `round(i·k/16)`, conditioned on the current state, the abstract region `z` and the span `k` (16 to 256 steps). Sampling uses 16 flow steps. | Every archive segment `s_t … s_{t+k}`, with `E_a(s_{t+k})` as its region, so no labels are needed. 100,000 updates, batch 256. |
+| Tracker | An MLP `π(a \| s, s', j)` (3 layers of 512 units) gives the action that moves `s` toward the state `s'` recorded `j ≤ 16` steps later. | Regression on archive actions. 100,000 updates, batch 1024. |
+| Follower | When the planner chooses a subgoal `(z, k)`, the flow samples keyframes. The tracker moves toward the next keyframe not yet due, and the keyframes are generated again every 16 steps from the current state with the steps left. | — |
+
+The terminal goal is still pursued by the latent-goal executor from its full encoding, so direct pursuit stays the planner's floor. With `--arrival p`, a subgoal ends early when the abstract outcome head judges its region reached with probability `p` or more. In Scene this changed little on development starts, so the frozen configuration ends subgoals on their duration.
+
+The frozen Scene configuration is `--abstract --realize --goal-head --continuation policy --trial-share 0.2 --value-slots 4`, with three online rounds of 256 episodes on Tasks 2 to 5. [Commands](experiments.md#evaluate-the-method-on-the-scene-test-split)
 
 ## Notation
 
