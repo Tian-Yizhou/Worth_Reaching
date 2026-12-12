@@ -100,6 +100,10 @@ class OptionRunConfig:
     surprise_quantile: float = 0.95
     bank: int = 200_000
     """Encoded archive states the snapping arms choose from."""
+    chain_budgets: tuple[float, ...] = (1.0, 0.6, 0.4, 0.25, 0.15)
+    """Budget fractions the chain arms propose whole chains under."""
+    chain_samples: int = 32
+    """Chains sampled per budget fraction at a decision."""
 
     def __post_init__(self) -> None:
         if self.online.trial_share > 0 and not self.value.goal_head:
@@ -115,6 +119,8 @@ class OptionRunConfig:
             or not set(self.eval_costs) <= set(self.value.time_costs)
             or not 0 < self.surprise_quantile < 1
             or self.bank < 1
+            or not self.chain_budgets
+            or self.chain_samples < 1
         ):
             raise ValueError(
                 "Evaluate time costs the value was trained on, with a surprise "
@@ -228,6 +234,30 @@ def option_arms(
             result[f"online/fast_{name}@{cost:g}"] = (ONLINE, replace(fast, **change))
         # Last, so that the earlier arms keep their random streams.
         result[f"offline/fast_floor@{cost:g}"] = (OFFLINE, replace(fast, floor=True))
+    if config.value.goal_head:
+        # Whole chains valued by their hops (docs/chain-planner.md); after every
+        # other arm for the same reason.
+        chain = replace(
+            planner,
+            time_cost=cost,
+            proposal_budgets=config.chain_budgets,
+            samples=config.chain_samples,
+            chain=True,
+        )
+        result[f"offline/chain@{cost:g}"] = (OFFLINE, chain)
+        result[f"online/chain@{cost:g}"] = (ONLINE, chain)
+        follow = replace(chain, follow=True)
+        result[f"offline/chain_follow@{cost:g}"] = (OFFLINE, follow)
+        result[f"online/chain_follow@{cost:g}"] = (ONLINE, follow)
+        # An ablation of the chain planner: the single long-range value after the
+        # current point.
+        direct = replace(follow, chain_value="direct")
+        result[f"offline/chain_direct@{cost:g}"] = (OFFLINE, direct)
+        # The option planner with its long-range estimates replaced by chain values
+        # (docs/chain-planner.md): its candidates, floor and execution, unchanged.
+        valued = replace(fast, floor=True, chain_values=True)
+        result[f"offline/fast_floor_chain@{cost:g}"] = (OFFLINE, valued)
+        result[f"online/fast_floor_chain@{cost:g}"] = (ONLINE, valued)
     return result
 
 

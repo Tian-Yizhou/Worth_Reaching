@@ -37,6 +37,32 @@ goal is pursued by its full encoding.
 With `arrival`, a subgoal also ends when the completion's outcome head judges it
 reached: an abstract subgoal is a region, which the executor may pass through before
 its duration is spent.
+
+With `chain` (docs/chain-planner.md), each sampled route is one candidate: a whole
+chain of subgoals, the route's points in order, ending at the goal. The candidate is
+pursued toward its first point, and valued as the product of its hop probabilities,
+G at time cost 0 from the current state to the first point and between consecutive
+points over their offsets, so the first subgoal is valued assuming the later ones are
+achieved. The goal alone competes at every decision as a one-hop chain over at most
+`hop_limit` actions, valued by G over that span: G over a longer span is not trusted.
+Pursued, it is decided anew when that span ends. Expected utility, with success at
+the chain's end and failure costing the whole remaining budget, is
+J (1 - λ b) - (1 - J) λ r for a chain of probability J and span b, with r remaining.
+With `follow`, the planner keeps to the chosen chain: once the outcome head judges the
+current point reached, it pursues the chain's next point not yet reached, and the goal
+after the last one, or the goal at once if it is worth more as a one-hop chain; it
+samples chains anew only when a hop's duration ends unreached, or on the usual value
+and switch tests. An ablation, `chain_value="direct"`, values a chain after its
+current point by the single long-range G instead of its later hops.
+
+With `chain_values` (docs/chain-planner.md, "Chain values in the option planner"),
+the option planner keeps its candidates, its floor and its execution, and only its
+long-range estimates are replaced: a candidate at a route's point k, pursued for that
+point's offset, is valued as the chain from the current state to that point and on
+through the route's later points to the goal, the product of the hops' G at time cost
+0, with the same expected utility as above. A first hop longer than `hop_limit` is not
+a candidate, a point the current state is already in (by `skip_reached`) is not one,
+and the goal competes as a hop of at most `hop_limit` actions.
 """
 
 from collections import deque
@@ -92,6 +118,33 @@ class PlannerConfig:
     arrival: float | None = None
     """Decide anew once the completion's outcome head gives at least this probability
     that the current subgoal has been reached; needs a completion with that head."""
+    chain: bool = False
+    """Value each sampled route as a whole chain of hops (see the module notes)."""
+    hop_limit: int = 200
+    """Under `chain`, the longest span G is trusted over: the goal alone competes
+    as a hop of at most this many actions."""
+    min_hop: int = 25
+    """Under `chain`, the shortest first hop: a chain is pursued toward its first
+    point at least this many actions ahead, and earlier points are skipped. Short
+    proposal budgets otherwise give first hops of a few actions, and the planner
+    decides again every few actions."""
+    follow: bool = False
+    """Under `chain`, keep to the chosen chain: on arrival at its current point,
+    pursue its next point (see the module notes). Needs `skip_reached`, which also
+    sets the arrival threshold."""
+    skip_reached: float | None = 0.9
+    """Under `chain`, also skip leading points whose region the current state is
+    already in, by the completion's outcome head at least this probability: a
+    subgoal already achieved is not one, and a chain that starts by staying put
+    loses nothing by the product of its hops, so the planner otherwise defers the
+    work at every decision."""
+    chain_values: bool = False
+    """Value the option planner's own candidates as chains of hops instead of by the
+    long-range option value (see the module notes)."""
+    chain_value: str = "hops"
+    """Under `chain`, how a chain is valued after its current point: "hops", by the
+    product of its later hops; "direct", an ablation, by G from that point straight to
+    the goal over the chain's remaining span, the single long-range value."""
 
     def __post_init__(self) -> None:
         if (
@@ -106,6 +159,13 @@ class PlannerConfig:
             or not 0 <= self.explore <= 1
             or (self.floor and not (self.subgoals and self.goal_candidate))
             or (self.arrival is not None and not 0 < self.arrival < 1)
+            or (self.chain and (self.floor or self.slots is not None))
+            or self.hop_limit < 1
+            or self.min_hop < 1
+            or (self.skip_reached is not None and not 0 < self.skip_reached < 1)
+            or (self.follow and not (self.chain and self.skip_reached is not None))
+            or self.chain_value not in ("hops", "direct")
+            or (self.chain_values and (self.chain or self.slots is not None))
         ):
             raise ValueError(
                 "Use a non-negative time cost and margin, positive samples, at "
@@ -124,6 +184,18 @@ class Option:
     """Predicted latents at earlier offsets, as (step, latent)."""
     source: int = -1
     """The proposal budget that produced the candidate; -1 for the terminal goal."""
+    tail: np.ndarray | None = None
+    """Under `chain`: the probability, per head, of the hops after the first point,
+    through the later points to the goal."""
+    span: int = 0
+    """Under `chain`: the actions from the first point to the goal along the chain."""
+    rest: np.ndarray | None = None
+    """Under `chain`: the later points, in order, shape (points, latent)."""
+    spans: np.ndarray | None = None
+    """Under `chain`: the actions of each hop after the first point, into each later
+    point and last into the goal."""
+    hops: np.ndarray | None = None
+    """Under `chain`: the probability of each of those hops, shape (heads, hops)."""
     pursue: Callable[..., np.ndarray] | None = None
     """With a follower: the executor made for this subgoal when it was last selected,
     called as `pursue(observation, None)` once per action."""
@@ -177,6 +249,14 @@ class OptionPlanner:
             raise ValueError("Snapping candidates needs a bank of encoded states")
         if config.arrival is not None and getattr(completion, "reach", None) is None:
             raise ValueError("Judging arrival needs a completion with an outcome head")
+        if (config.chain or config.chain_values) and getattr(value, "g", None) is None:
+            raise ValueError("Valuing chains needs a value with a goal head")
+        if (
+            (config.chain or config.chain_values)
+            and config.skip_reached is not None
+            and getattr(completion, "reach", None) is None
+        ):
+            raise ValueError("Skipping reached points needs an outcome head")
         self.completion, self.value, self.act_latent = completion, value, act_latent
         self.bank = bank
         self.key, self.limit, self.config = key, limit, config
@@ -233,7 +313,7 @@ class OptionPlanner:
         )
 
     def _left(self, option: Option, remaining: int) -> int:
-        if option.goal:
+        if option.goal and not (self.config.chain or self.config.chain_values):
             return remaining
         return option.duration - (self.step - option.start)
 
@@ -242,6 +322,14 @@ class OptionPlanner:
         if self.current is None:
             return "start"
         option = self.current.option
+        if self.config.follow and option.rest is not None:
+            reached = (
+                float(self.completion.arrival(state[None], option.latent, 1.0)[0])
+                >= self.config.skip_reached
+            )
+            if reached:
+                self._advance(state, target, remaining)
+                return None
         if self._left(option, remaining) <= 0:
             if self._committed():
                 self._log_commit_end(state, target, remaining)
@@ -330,6 +418,8 @@ class OptionPlanner:
         }
 
     def _score(self, state, target, options: list[Option], remaining: int):
+        if self.config.chain or self.config.chain_values:
+            return self._chain_score(state, target, options, remaining)
         heads = self.value.score(
             state,
             target,
@@ -348,15 +438,88 @@ class OptionPlanner:
             )[:, None]
         return heads
 
+    def _advance(self, state, target, remaining: int) -> None:
+        """Pursue the chosen chain's next point not yet reached, or the goal."""
+        option, threshold = self.current.option, self.config.skip_reached
+        rest, spans, hops = option.rest, option.spans, option.hops
+        index = 0
+        while index < len(rest) and (
+            float(self.completion.arrival(state[None], rest[index], 1.0)[0])
+            >= threshold
+        ):
+            index += 1
+        goal = self._goal_option(target, remaining)
+        if index == len(rest):
+            chosen = goal
+        else:
+            duration = int(spans[: index + 1].sum())
+            later = int(spans[index + 1 :].sum())
+            if self.config.chain_value == "direct":
+                tail = self._direct(rest[index][None], target, [later])[:, 0]
+            else:
+                tail = hops[:, index + 1 :].prod(axis=-1)
+            chosen = Option(
+                rest[index].astype(np.float32),
+                min(duration, remaining),
+                self.step,
+                source=option.source,
+                tail=tail,
+                span=later,
+                rest=rest[index + 1 :],
+                spans=spans[index + 1 :],
+                hops=hops[:, index + 1 :],
+            )
+        candidates = [chosen] if chosen is goal else [chosen, goal]
+        heads = self._score(state, target, candidates, remaining)
+        best = int(np.argmax(self._utility(heads)))
+        chosen = candidates[best]
+        self.current = Selected(
+            chosen, float(self._utility(heads)[best]), float(heads[:, best].std())
+        )
+        self._follow(chosen)
+        self.log.triggers["advance"] = self.log.triggers.get("advance", 0) + 1
+        self.log.pursued.append((self.step, chosen.latent, chosen.duration, False))
+
+    def _direct(self, latents, target, spans) -> np.ndarray:
+        """G from each latent straight to the goal over its span, shape (heads, rows)."""
+        return self.value.hop_score(
+            latents,
+            np.broadcast_to(target, latents.shape),
+            np.asarray(spans, dtype=np.float32),
+        )
+
+    def _goal_option(self, target, remaining: int) -> Option:
+        """The goal alone; under `chain`, as a hop of at most `hop_limit` actions."""
+        duration = remaining
+        if self.config.chain or self.config.chain_values:
+            duration = min(remaining, self.config.hop_limit)
+        return Option(target, duration, self.step, goal=True)
+
+    def _chain_score(self, state, target, options: list[Option], remaining: int):
+        """Expected utility of each chain, per head, from the hop probabilities."""
+        lefts = np.array([self._left(option, remaining) for option in options])
+        heads = self.value.hop_score(
+            np.broadcast_to(state, (len(options), state.size)),
+            np.stack([option.latent for option in options]),
+            lefts,
+        )
+        spans = lefts.astype(np.float64)
+        for i, option in enumerate(options):
+            if not option.goal:
+                heads[:, i] *= option.tail
+                spans[i] += option.span
+        cost = self.config.time_cost
+        return heads * (1 - cost * spans) - (1 - heads) * cost * remaining
+
     def _decide(self, observation, goal, state, target, remaining, trigger):
         config, options = self.config, []
         if trigger == "start":
             self.start_latent = state
         if config.subgoals:
-            options = self._propose(goal, remaining)
+            options = self._propose(goal, remaining, target, state)
             self.log.generations += 1
         if config.goal_candidate:
-            options.append(Option(target, remaining, self.step, goal=True))
+            options.append(self._goal_option(target, remaining))
         heads = self._score(state, target, options, remaining)
         utility = self._utility(heads)
         best = int(np.argmax(utility))
@@ -385,6 +548,7 @@ class OptionPlanner:
         by_value = best == greedy and len(options) > 1
         self.log.pursued.append((self.step, chosen.latent, chosen.duration, by_value))
         sampled = [i for i, option in enumerate(options) if not option.goal]
+        with_goal = options[-1].goal
         self.log.decisions.append(
             {
                 "step": self.step,
@@ -395,15 +559,13 @@ class OptionPlanner:
                 "source": chosen.source,
                 "explored": best != greedy,
                 "value": float(utility[best]),
-                "goal_value": float(utility[-1]) if config.goal_candidate else None,
+                "goal_value": float(utility[-1]) if with_goal else None,
                 "best_sampled_value": float(utility[sampled].max())
                 if sampled
                 else None,
                 "candidates": len(options),
                 "spread": float(heads[:, best].std()),
-                "goal_spread": float(heads[:, -1].std())
-                if config.goal_candidate
-                else None,
+                "goal_spread": float(heads[:, -1].std()) if with_goal else None,
                 "sampled_mean": float(utility[sampled].mean()) if sampled else None,
                 "sampled_median": float(np.median(utility[sampled]))
                 if sampled
@@ -428,6 +590,8 @@ class OptionPlanner:
         first.
         """
         sampled = np.delete(np.arange(heads.shape[1]), goal)
+        if not len(sampled):
+            return None, 0.0, 0.0
         values = heads[:, sampled]
         advantage = np.array(
             [
@@ -460,7 +624,7 @@ class OptionPlanner:
             held.append(heads[head, int(np.argmax(self._utility(others)))])
         return float(np.mean(held))
 
-    def _propose(self, goal, remaining) -> list[Option]:
+    def _propose(self, goal, remaining, target, state) -> list[Option]:
         completion, options = self.completion, []
         queries = completion.config.queries
         for index, fraction in enumerate(self.config.proposal_budgets):
@@ -474,6 +638,16 @@ class OptionPlanner:
                 candidates=self.config.samples,
             )
             offsets = np.maximum(context.offsets[0], 1)
+            if self.config.chain:
+                options += self._chains(
+                    routes[0], offsets, budget, target, index, state
+                )
+                continue
+            if self.config.chain_values:
+                options += self._chain_candidates(
+                    routes[0], offsets, budget, target, index, state
+                )
+                continue
             slots = self.config.slots or range(len(offsets))
             options += [
                 Option(
@@ -495,6 +669,89 @@ class OptionPlanner:
             for option, latent in zip(options, snapped, strict=True):
                 option.latent = latent.astype(np.float32)
         return options
+
+    def _chains(self, routes, offsets, budget, target, source, state) -> list[Option]:
+        """One candidate per route: pursue its first point at least `min_hop`
+        actions ahead and not yet reached, valued with the hops of the rest of the
+        chain, through its later points to the goal."""
+        config = self.config
+        count, points, size = routes.shape
+        open_ = np.broadcast_to(offsets >= config.min_hop, (count, points)).copy()
+        if config.skip_reached is not None:
+            reached = self.completion.arrival(routes.reshape(-1, size), state, 1.0)
+            open_ &= reached.reshape(count, points) < config.skip_reached
+        # The first open point, or the last point when none is.
+        first = np.where(open_.any(axis=1), open_.argmax(axis=1), points - 1)
+        ends = np.concatenate(
+            [routes[:, 1:], np.broadcast_to(target, (count, 1, size))], axis=1
+        )
+        spans = np.diff(np.append(offsets, max(budget, offsets[-1] + 1)))
+        hops = self.value.hop_score(
+            routes.reshape(-1, size), ends.reshape(-1, size), np.tile(spans, count)
+        ).reshape(-1, count, points)
+        later = np.arange(points)[None] >= first[:, None]
+        tails = np.where(later[None], hops, 1.0).prod(axis=-1)
+        if config.chain_value == "direct":
+            tails = self._direct(
+                routes[np.arange(count), first],
+                target,
+                [spans[start:].sum() for start in first],
+            )
+        return [
+            Option(
+                route[first[i]].astype(np.float32),
+                int(offsets[first[i]]),
+                self.step,
+                path=(),
+                source=source,
+                tail=tails[:, i],
+                span=int(spans[first[i] :].sum()),
+                rest=route[first[i] + 1 :],
+                spans=spans[first[i] :],
+                hops=hops[:, i, first[i] :],
+            )
+            for i, route in enumerate(routes)
+        ]
+
+    def _chain_candidates(
+        self, routes, offsets, budget, target, source, state
+    ) -> list[Option]:
+        """The option planner's candidates, every point of every route pursued for its
+        offset, each valued as the chain through the route's later points to the goal.
+        Points beyond `hop_limit` actions, or whose region the current state is
+        already in, are left out."""
+        config = self.config
+        count, points, size = routes.shape
+        open_ = np.broadcast_to(offsets <= config.hop_limit, (count, points)).copy()
+        if config.skip_reached is not None:
+            reached = self.completion.arrival(routes.reshape(-1, size), state, 1.0)
+            open_ &= reached.reshape(count, points) < config.skip_reached
+        ends = np.concatenate(
+            [routes[:, 1:], np.broadcast_to(target, (count, 1, size))], axis=1
+        )
+        spans = np.diff(np.append(offsets, max(budget, offsets[-1] + 1)))
+        hops = self.value.hop_score(
+            routes.reshape(-1, size), ends.reshape(-1, size), np.tile(spans, count)
+        ).reshape(-1, count, points)
+        # The product of each route's hops from each point on, per head.
+        tails = np.flip(np.cumprod(np.flip(hops, axis=-1), axis=-1), axis=-1)
+        return [
+            Option(
+                route[slot].astype(np.float32),
+                int(offsets[slot]),
+                self.step,
+                path=tuple(
+                    (self.step + int(offsets[earlier]), route[earlier])
+                    for earlier in range(slot)
+                ),
+                source=source,
+                tail=tails[:, i, slot],
+                span=int(spans[slot:].sum()),
+            )
+            for i, route in enumerate(routes)
+            for slot in range(points)
+            if open_[i, slot]
+        ]
 
 
 def surprise_threshold(completion, batch, seed: int, quantile: float) -> float:
