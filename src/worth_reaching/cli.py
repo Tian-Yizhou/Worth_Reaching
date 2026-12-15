@@ -175,6 +175,20 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
+def _scene_route_executor(args: argparse.Namespace) -> dict[str, object]:
+    from worth_reaching.adapters import adapter
+    from worth_reaching.evaluation.route_executor import run
+
+    return run(
+        args.trained,
+        args.out,
+        adapter("scene", data_dir=args.data_dir),
+        updates=args.updates,
+        weighted=not args.unweighted,
+        same_updates=args.same_updates,
+    )
+
+
 def _scene_evaluate(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.ogbench_manipulation import evaluate_frozen_scene
 
@@ -412,6 +426,33 @@ def main() -> None:
     add_option_arguments(scene_options)
     add_abstraction_arguments(scene_options)
     scene_options.set_defaults(run=_scene_options, extra="ogbench")
+    route_executor = commands.add_parser(
+        "scene-route-executor",
+        help="Train the executor that follows a chosen subgoal's whole route",
+    )
+    route_executor.add_argument(
+        "--trained",
+        type=Path,
+        required=True,
+        help="A scene-options run with an abstract world model and a realizer",
+    )
+    route_executor.add_argument("--out", type=Path, required=True)
+    route_executor.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    route_executor.add_argument("--updates", type=int, default=100_000)
+    route_executor.add_argument(
+        "--same-updates",
+        type=int,
+        default=4000,
+        help="Updates of the network that finds key changes",
+    )
+    route_executor.add_argument(
+        "--unweighted",
+        action="store_true",
+        help="Ablation: demonstrations not weighted by contribution",
+    )
+    route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
     comparison = commands.add_parser(
         "attempt-compare", help="Fit and compare shared-bank selectors"
     )

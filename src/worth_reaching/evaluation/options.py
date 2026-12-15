@@ -273,12 +273,36 @@ def option_arms(
             OFFLINE,
             replace(dp, dp_goal="oneshot"),
         )
+    if floor:
+        # The single-step planner whose chosen subgoal is followed along its whole
+        # route by the route executor (models/route_executor.py); it shares the
+        # stream of `offline/fast_floor` (see `stream_index`).
+        result[f"offline/fast_floor_route@{cost:g}"] = (
+            OFFLINE,
+            replace(fast, floor=True, route=True),
+        )
     return result
+
+
+def stream_index(arms: dict[str, Arm], name: str) -> int:
+    """The arm's random stream: its place among all arms. An arm that follows whole
+    routes shares the stream of the same planner without them, so both make the same
+    decisions until their executors differ: a paired comparison."""
+    value, setting = arms[name]
+    if not isinstance(setting, str) and setting.route:
+        plain = replace(setting, route=False)
+        name = next(
+            other
+            for other, (kept, configured) in arms.items()
+            if kept == value and configured == plain
+        )
+    return list(arms).index(name)
 
 
 def select_arms(arms: dict[str, Arm], names: tuple[str, ...] | None) -> dict[str, Arm]:
     """The named arms, in their usual order, or all that need no further model: the
-    key-change and DP-valued arms plan with models an ordinary run does not train.
+    key-change, DP-valued and route arms plan with models an ordinary run does not
+    train.
 
     Workers should still receive every arm: an arm's random stream depends on its
     place among all arms, so a selection replays the same episodes."""
@@ -286,7 +310,8 @@ def select_arms(arms: dict[str, Arm], names: tuple[str, ...] | None) -> dict[str
         return {
             name: (value, setting)
             for name, (value, setting) in arms.items()
-            if isinstance(setting, str) or not (setting.events or setting.dp)
+            if isinstance(setting, str)
+            or not (setting.events or setting.dp or setting.route)
         }
     unknown = set(names) - set(arms)
     if unknown:

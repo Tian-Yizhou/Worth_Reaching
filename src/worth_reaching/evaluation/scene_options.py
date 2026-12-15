@@ -235,7 +235,7 @@ def _policy(arm: str, task: int, seed: int):
         worker["values"][value],
         worker["latent_executor"].act,
         stream_seed(
-            completion.config.seed, task, seed, list(worker["arms"]).index(arm)
+            completion.config.seed, task, seed, shared.stream_index(worker["arms"], arm)
         ),
         worker["limit"],
         setting,
@@ -489,6 +489,12 @@ def run(
         follower = load_realizer(
             realized, abstract_entry, full_completion, realize.replan
         )
+        if realize.route is not None:
+            from worth_reaching.evaluation.route_executor import load_route_executor
+
+            follower = replace(
+                follower, route=load_route_executor(realize.route, abstract_entry)
+            )
         path_model = None
     model = completion.config
     windows = validation.sample_windows(
@@ -642,7 +648,11 @@ def run(
             "region_executor": executor_entry,
             "realizer": None
             if realized is None
-            else {**realized, "replan": realize.replan},
+            else {
+                **realized,
+                "replan": realize.replan,
+                "route": None if realize.route is None else str(realize.route),
+            },
             "weights_sha256": sha256(weights_path.read_bytes()).hexdigest(),
             "recipe": recipe,
             "labels": labels,

@@ -66,6 +66,20 @@ The terminal goal is still pursued by the latent-goal executor from its full enc
 
 The frozen Scene configuration is `--abstract --realize --goal-head --continuation policy --trial-share 0.2 --value-slots 4`, with three online rounds of 256 episodes on Tasks 2 to 5. [Commands](experiments.md#evaluate-the-method-on-the-scene-test-split)
 
+## Route executor
+
+The best result so far (test split, 8 seeds: 92.0 ± 2.0, offline data only) keeps the offline single-step planner (`offline/fast_floor`) and changes only how a chosen subgoal is executed: arm `offline/fast_floor_route`, with `--realize-route` naming a model trained by `wr scene-route-executor`. Its decisions and random streams are those of `offline/fast_floor`, so the two arms are a paired comparison.
+
+| Model | Design | Trained on |
+|---|---|---|
+| Route executor | A flow with the realization's DiT blocks (width 256, depth 4, 4 heads): 16 keyframe tokens and 8 route-point tokens. It generates the next 128 actions as 16 keyframes 8 actions apart, conditioned on the current state and the chosen subgoal's whole route: the earlier points of the route it was sampled on and the subgoal last, in order, each with its place in the order, not a time. Points already passed stay in; where on the route the state is, and the pace, are the network's to infer. Sampling uses 16 flow steps. | Demonstration segments of 16 to 750 actions with 1 to 8 points evenly spaced on them, the last at the segment's end, and the current state anywhere on the segment. Weighted by contribution (below). 100,000 updates, batch 256. |
+| `Same` | An MLP (2 layers of 256 units) on two abstract latents: does state `s` still pass the task's success test with anchor `a` as its goal. | Pairs 1 to 250 actions apart in one demonstration (nine in ten) or from anywhere, labeled by the task's success test from the task adapter. 4,000 updates. |
+| Key changes | Along a demonstration, a cut where the state stops being the same as its anchor (`Same` below 0.5); cut durations are fitted as two kinds, passing and resting, and a key change is where a resting state begins. | — |
+| Contribution | The fall of the actions needed to reach the segment's end, per action, up to the next key change. Actions needed come from the latent-goal GCIVL value: a value `v` with discount `γ` means `log(1 + (1 − γ)v) / log γ` actions. Twice the batch is drawn and sorted by the actions left to the end; of each two neighbours the one contributing more is kept. | — |
+| Follower | The tracker of the realization moves toward the next keyframe due; keyframes are generated again every 16 actions. | — |
+
+Demonstrations and the success test reach these models through the task adapter (`adapters/`), so they are written once for every task.
+
 ## Notation
 
 | Symbol | Meaning |

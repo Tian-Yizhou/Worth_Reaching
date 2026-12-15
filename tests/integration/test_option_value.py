@@ -1356,7 +1356,11 @@ def test_arms_that_need_a_further_model_run_only_when_named():
     arms = option_arms(
         OptionRunConfig(value=OptionValueConfig(goal_head=True)), (), floor=True
     )
-    further = {name for name in arms if "chain_events" in name or "dp_floor" in name}
-    assert len(further) == 4
+    further = {
+        name
+        for name in arms
+        if "chain_events" in name or "dp_floor" in name or "_route@" in name
+    }
+    assert len(further) == 5
     assert list(select_arms(arms, None)) == [n for n in arms if n not in further]
     assert set(select_arms(arms, tuple(further))) == further

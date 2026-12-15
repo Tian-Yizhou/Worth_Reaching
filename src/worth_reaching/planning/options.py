@@ -162,6 +162,10 @@ class PlannerConfig:
     """Under `dp`, the goal's own value: "hop", one hop over the span the completion
     gives its last hop at the remaining budget, consistent with chains; "oneshot", the
     offline goal head over the whole remaining budget (a control)."""
+    route: bool = False
+    """With a follower that has a route executor, a chosen subgoal is pursued along
+    the whole route it was sampled on: its earlier points and the subgoal, in order and
+    without times (`models/route_executor.py`). Decisions are unchanged."""
 
     def __post_init__(self) -> None:
         if (
@@ -187,6 +191,7 @@ class PlannerConfig:
             or self.dp not in (None, "reach_g", "reach_dp")
             or self.dp_goal not in ("hop", "oneshot")
             or (self.dp is not None and (self.chain or self.chain_values))
+            or (self.route and (self.chain or self.chain_values or self.dp))
         ):
             raise ValueError(
                 "Use a non-negative time cost and margin, positive samples, at "
@@ -288,6 +293,8 @@ class OptionPlanner:
             or getattr(completion, "reach", None) is None
         ):
             raise ValueError("Key-change chains need a duration model and outcome head")
+        if config.route and getattr(follower, "route", None) is None:
+            raise ValueError("Following whole routes needs a route executor")
         self.completion, self.value, self.act_latent = completion, value, act_latent
         self.chain_value = chain_value
         self.bank = bank
@@ -336,6 +343,12 @@ class OptionPlanner:
     def _follow(self, option: Option) -> None:
         """Make the executor of a newly selected subgoal, with a follower."""
         if self.follower is None or option.goal:
+            return
+        if self.config.route:
+            option.pursue = self.follower.route_pursuer(
+                [latent for _, latent in option.path] + [option.latent],
+                stream_seed(self.key, self.step, 3),
+            )
             return
         option.pursue = self.follower.pursuer(
             list(self.history),

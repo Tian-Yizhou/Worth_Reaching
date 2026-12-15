@@ -47,6 +47,9 @@ class RealizeConfig:
     source: Path | None = None
     """A directory holding a realizer trained on the same abstract world model, to
     reuse instead of training one."""
+    route: Path | None = None
+    """A route executor saved by `wr scene-route-executor`, for arms that follow the
+    chosen subgoal's whole route."""
 
     def __post_init__(self) -> None:
         if self.replan is not None and self.replan < 1:

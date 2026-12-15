@@ -491,6 +491,20 @@ Evaluation follows OGBench's `impls/utils/evaluation.py`:
 
 The resets are seeded from 83001 so that every arm plays the same starts. OGBench draws its resets unseeded from the same distribution. Report the five-task score as mean ± standard deviation over training seeds, as OGBench does.
 
+### Follow the chosen subgoal's whole route
+
+The best offline result keeps the offline single-step planner and executes each chosen subgoal along its whole route with the route executor ([model](model_architecture.md#route-executor)). It needs a finished third or fourth run of the chain above, whose abstract world model, realizer and regions run it reuses; demonstrations and the success test come from the Scene adapter.
+
+```bash
+uv run --no-sync wr scene-route-executor --trained $run/test --out $run/route   # about 70 minutes on one GPU
+uv run --no-sync wr scene-options --regions $run/regions $method --trained $run/test \
+  --online-rounds 0 --realize-route $run/route --task 1 --task 2 --task 3 --task 4 --task 5 \
+  --eval-split test --eval-repeats 100 --eval-workers 16 \
+  --arms offline/fast_floor_route@0.001 --out $run/route-test
+```
+
+`offline/fast_floor_route@0.001` shares the random streams of `offline/fast_floor@0.001`, so the two make the same decisions until their executors differ. `--unweighted` trains the ablation without contribution weights.
+
 ### Compare native CPU and batched CUDA Scene evaluation
 
 `scene-evaluate` loads a completed `scene-latent` run and evaluates the frozen controller and planner. Use the same checkpoint, tasks, split, seeds and budgets for both backends. On Linux x86-64, add `--extra scene-warp` to the Scene install for CUDA physics.

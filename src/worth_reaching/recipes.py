@@ -203,6 +203,7 @@ def realize(args: argparse.Namespace):
         tracker=TrackerConfig(updates=args.realize_tracker_updates),
         replan=args.realize_replan or None,
         source=args.realize_from,
+        route=args.realize_route,
     )
 
 
@@ -261,6 +262,12 @@ def add_abstraction_arguments(command) -> None:
         "--realize-from",
         type=Path,
         help="Reuse the realization model and tracker saved in this directory",
+    )
+    command.add_argument(
+        "--realize-route",
+        type=Path,
+        help="With --realize, a route executor saved by scene-route-executor: the "
+        "route arms follow each chosen subgoal's whole route with it",
     )
     command.add_argument(
         "--realize-flow-updates",
