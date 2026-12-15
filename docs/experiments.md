@@ -134,8 +134,10 @@ From the repository root, install the CPU dependencies used by CI and run the re
 uv sync --locked --group dev --extra training-cpu --extra ogbench --extra pointmaze
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check src tests
-CUDA_VISIBLE_DEVICES= JAX_PLATFORMS=cpu uv run --no-sync pytest
+uv run --no-sync pytest -n 16
 ```
+
+The default run skips the end-to-end tests marked `slow`. Run them with `uv run --no-sync pytest -m slow -n 20` before a PR; on the server they take about 15 minutes with 20 workers. Tests hide the GPUs unless the shell sets `CUDA_VISIBLE_DEVICES`.
 
 ## Run artifacts
 
