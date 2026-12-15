@@ -93,12 +93,18 @@ def _scene_reachability(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
+def _task(args: argparse.Namespace):
+    from worth_reaching.adapters import adapter
+
+    return adapter(args.env, data_dir=args.data_dir)
+
+
 def _scene_executor(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.scene_executor import run
     from worth_reaching.models.gcivl import GCIVLConfig
 
     return run(
-        args.data_dir,
+        _task(args),
         args.out,
         GCIVLConfig(updates=args.updates, batch_size=args.batch_size),
         seed=args.seed,
@@ -139,7 +145,7 @@ def _scene_regions(args: argparse.Namespace) -> dict[str, object]:
         sample_repeats=args.sample_repeats,
     )
     return run(
-        args.data_dir,
+        _task(args),
         args.executor,
         args.out,
         config,
@@ -156,7 +162,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.scene_options import SceneOptionConfig, run
 
     return run(
-        args.data_dir,
+        _task(args),
         args.regions,
         args.out,
         SceneOptionConfig(**settings(args)),
@@ -176,13 +182,12 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _scene_route_executor(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.adapters import adapter
     from worth_reaching.evaluation.route_executor import run
 
     return run(
         args.trained,
         args.out,
-        adapter("scene", data_dir=args.data_dir),
+        _task(args),
         updates=args.updates,
         weighted=not args.unweighted,
         same_updates=args.same_updates,
@@ -453,6 +458,15 @@ def main() -> None:
         help="Ablation: demonstrations not weighted by contribution",
     )
     route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
+    from worth_reaching.adapters import ADAPTERS
+
+    for command in (executor, scene_regions, scene_options, route_executor):
+        command.add_argument(
+            "--env",
+            choices=sorted(ADAPTERS),
+            default="scene",
+            help="The task, through its adapter (default: scene)",
+        )
     comparison = commands.add_parser(
         "attempt-compare", help="Fit and compare shared-bank selectors"
     )

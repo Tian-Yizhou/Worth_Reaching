@@ -7,6 +7,7 @@ import gymnasium as gym
 import mujoco
 import numpy as np
 import ogbench  # noqa: F401 - registers OGBench Gymnasium environments
+from ogbench.manipspace.envs.cube_env import CubeEnv
 from ogbench.manipspace.envs.scene_env import SceneEnv
 
 from worth_reaching.tasks.ogbench_manipulation.spec import ManipulationTask
@@ -25,7 +26,11 @@ class _SeededScene(_PersistentActionSpace, SceneEnv):
     pass
 
 
-_ENV_TYPES = {"scene": _SeededScene}
+class _SeededCube(_PersistentActionSpace, CubeEnv):
+    pass
+
+
+_ENV_TYPES = {"scene": _SeededScene, "cube": _SeededCube}
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,5 +1,8 @@
 """Plan with latent options and a budget-conditioned value in Scene.
 
+Other manipulation tasks come through their task adapter (`adapters/`), which supplies
+the demonstrations, the success test, the action limit and the evaluation episodes.
+
 A `scene-regions` run supplies the world model and the latent-goal GCIVL executor, and
 its `scene-executor` run supplies the observation-goal executor for direct execution.
 This runner fits the option value on hindsight options from the Scene archive, whose
@@ -35,8 +38,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
-from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.evaluation import options as shared
 from worth_reaching.evaluation.abstraction import (
     AbstractConfig,
@@ -66,7 +69,6 @@ from worth_reaching.evaluation.realization import (
     realizer_entry,
     save_realizer,
 )
-from worth_reaching.evaluation.scene_reachability import scene_success
 from worth_reaching.evaluation.scene_regions import load_executor
 from worth_reaching.models.continuous_completion import (
     CompletionConfig,
@@ -93,17 +95,15 @@ from worth_reaching.models.training import (
 )
 from worth_reaching.planning.options import OptionPlanner, surprise_threshold
 from worth_reaching.planning.paths import PathFollower
-from worth_reaching.tasks.ogbench_manipulation.environment import Manipulation
 from worth_reaching.tasks.ogbench_manipulation.spec import (
     ACTION_SIZE,
-    SCENE,
+    BENCHMARKS,
     SEED_OFFSETS,
-    TASKS,
 )
 
 SCHEMA = "scene_options_v1"
 OPTION_WEIGHTS = "option-weights.pt"
-TRAIN_SEED_OFFSET = 20_000
+TRAIN_SEED_OFFSET = SEED_OFFSETS["train"]
 """Training resets start here, between the development and test seed ranges."""
 
 
@@ -118,15 +118,15 @@ class SceneOptionConfig(OptionRunConfig):
 
 
 def training_starts(
-    played: list[int], online: dict, tasks: tuple[int, ...], repeats: int
+    played: list[int], online: dict, tasks: tuple[int, ...], repeats: int, first: int
 ) -> list[tuple[int, int]]:
     """The last online round's training resets of each of `tasks`, `repeats` each:
-    starts the online value was fitted on. Training resets cycle through the tasks
-    `played`, one task per seed."""
+    starts the online value was fitted on. Training resets start at seed `first` and
+    cycle through the tasks `played`, one task per seed."""
     rounds, episodes = online["rounds"], online["episodes"]
     if rounds < 1:
         raise ValueError("--eval-split train needs online rounds")
-    begin = SCENE.seed_base + TRAIN_SEED_OFFSET + (rounds - 1) * episodes
+    begin = first + (rounds - 1) * episodes
     seeds: dict[int, list[int]] = {task: [] for task in tasks}
     for episode in range(episodes):
         task = played[episode % len(played)]
@@ -152,7 +152,7 @@ def load_regions(run: Path) -> tuple[LearnedCompletion, GCIVL, dict]:
     completion = LearnedCompletion.from_weights(CompletionConfig(**settings), values)
     executor_config = GCIVLConfig(**saved["latent_executor"])
     executor = GCIVL(
-        SCENE.observation_size,
+        BENCHMARKS[manifest["environment"]].observation_size,
         completion.config.latent_size,
         ACTION_SIZE,
         executor_config,
@@ -169,6 +169,7 @@ def _load(
     trained: Path,
     regions_sha: str,
     latent_size: int,
+    limit: int,
     config: SceneOptionConfig,
     names: tuple[str, ...] = (OFFLINE, ONLINE),
 ):
@@ -183,9 +184,7 @@ def _load(
         raise ValueError(f"{trained} was trained on a different scene-regions run")
     values = load_weights(trained / OPTION_WEIGHTS)
     restored = {
-        name: restore_option_value(
-            latent_size, SCENE.action_limit, config.value, values[name]
-        )
+        name: restore_option_value(latent_size, limit, config.value, values[name])
         for name in names
     }
     return restored, manifest["rounds"], manifest["labels"], manifest["recipe"]
@@ -200,7 +199,7 @@ def _start_worker(
     latent_executor,
     values,
     arm_configs,
-    limit,
+    adapter,
     online=None,
     bank=None,
     path=None,
@@ -213,13 +212,13 @@ def _start_worker(
     _WORKER.update(
         follower=follower,
         bank=bank,
-        env=Manipulation(SCENE),
+        env=adapter.episodes(),
         completion=completion,
         executor=executor,
         latent_executor=latent_executor,
         values=values,
         arms=arm_configs,
-        limit=limit,
+        limit=adapter.action_limit,
         online=online,
     )
 
@@ -250,19 +249,19 @@ def _play(batch: list[tuple[str, int, int]], collect: bool = False):
     online = _WORKER.get("online")
     rows, collected, trials = [], [], []
     for arm, task, seed in batch:
-        start = env.capture(task, seed)
+        observation, goal = env.reset(task, seed)
         policy = _policy(arm, task, seed)
         keep = (
             shared.branching(online, arm, policy.key)
             if collect and isinstance(policy, OptionPlanner)
             else None
         )
-        observation, trajectory = start.observation, [start.observation]
+        trajectory = [observation]
         actions, branches = [], []
         success, step = False, 0
         for step in range(1, limit + 1):
             decisions = len(policy.log.decisions) if keep else 0
-            action = policy(observation, start.goal)
+            action = policy(observation, goal)
             if keep and len(policy.log.decisions) > decisions and keep():
                 # Restored later by replaying the actions so far from the reset.
                 branches.append(shared.branch_point(policy, len(actions), observation))
@@ -276,7 +275,7 @@ def _play(batch: list[tuple[str, int, int]], collect: bool = False):
         if collect:
 
             def restore(count, task=task, seed=seed, actions=actions):
-                env.capture(task, seed)
+                env.reset(task, seed)
                 for action in actions[:count]:
                     env.step(action)
 
@@ -284,7 +283,7 @@ def _play(batch: list[tuple[str, int, int]], collect: bool = False):
                 arm,
                 policy,
                 np.stack(trajectory),
-                start.goal,
+                goal,
                 first,
                 limit,
                 online,
@@ -308,7 +307,7 @@ def _pool(
     latent_executor,
     values,
     arm_configs,
-    limit,
+    adapter,
     online=None,
     bank=None,
     path=None,
@@ -324,7 +323,7 @@ def _pool(
             latent_executor,
             values,
             arm_configs,
-            limit,
+            adapter,
             online,
             bank,
             path,
@@ -338,7 +337,7 @@ def _shards(planned: list, workers: int) -> list[list]:
 
 
 def run(
-    data_dir: Path,
+    adapter: TaskAdapter,
     regions_run: Path,
     out: Path,
     config: SceneOptionConfig,
@@ -381,24 +380,19 @@ def run(
         or workers < 1
         or not tasks
         or not train_tasks
-        or not set(tasks) | set(train_tasks) <= set(TASKS)
+        or not set(tasks) | set(train_tasks) <= set(adapter.tasks)
     ):
-        raise ValueError("Use positive repeats, workers and official Scene tasks")
-    train, validation = (
-        load_state_archive(
-            data_dir / f"{SCENE.dataset}{suffix}.npz",
-            observation_size=SCENE.observation_size,
-            action_size=ACTION_SIZE,
+        raise ValueError(
+            f"Use positive repeats, workers and official tasks of {adapter.environment}"
         )
-        for suffix in ("", "-val")
-    )
+    train, validation = adapter.demonstrations("train"), adapter.demonstrations("val")
     completion, latent_executor, regions = load_regions(regions_run)
     if regions["train_sha256"] != train.fingerprint:
-        raise ValueError("The scene-regions run used a different Scene archive")
+        raise ValueError("The scene-regions run used a different archive")
     executor_run = Path(regions["executor_run"])
     executor, _ = load_executor(executor_run)
     regions_sha = sha256((regions_run / WEIGHTS_FILE).read_bytes()).hexdigest()
-    limit = SCENE.action_limit
+    limit = adapter.action_limit
     source = trained or offline_from or online_from
     abstract_entry = earlier_abstraction(source, abstraction is not None)
     # The offline value does not depend on the executor; the online one does.
@@ -443,7 +437,7 @@ def run(
             ),
             validation.sample_windows(np.random.default_rng(801), 512, **settings),
             train,
-            scene_success,
+            adapter.success,
             limit,
             abstraction,
             out / "checkpoints",
@@ -460,14 +454,14 @@ def run(
                 train,
                 completion,
                 replace(latent_executor.config, updates=region_executor.updates),
-                scene_success,
+                adapter.success,
                 seed=completion.config.seed,
                 out=out / "checkpoints" / "region-executor",
             )
             executor_entry = save_region_executor(
                 out,
                 trained_executor,
-                (SCENE.observation_size, completion.config.latent_size, ACTION_SIZE),
+                (adapter.observation_size, completion.config.latent_size, ACTION_SIZE),
                 abstract_entry,
             )
         latent_executor = load_region_executor(executor_entry, abstract_entry)
@@ -511,7 +505,7 @@ def run(
         latents = completion.encode_observations(train.observations)
         options = label_options(
             train,
-            scene_success,
+            adapter.success,
             config.value.options,
             max_budget=limit,
             max_horizon=model.max_horizon,
@@ -521,7 +515,9 @@ def run(
         )
         start = None
         if online_from is not None:
-            loaded = _load(online_from, regions_sha, model.latent_size, config)[0]
+            loaded = _load(online_from, regions_sha, model.latent_size, limit, config)[
+                0
+            ]
             offline, start = loaded[OFFLINE], loaded[ONLINE]
         elif offline_from is None:
             offline = fit_option_value(
@@ -534,11 +530,11 @@ def run(
             )
         else:
             offline = _load(
-                offline_from, regions_sha, model.latent_size, config, (OFFLINE,)
+                offline_from, regions_sha, model.latent_size, limit, config, (OFFLINE,)
             )[0][OFFLINE]
         collection = config.collection_arms(surprise)
         episodes = config.online.episodes
-        train_base = SCENE.seed_base + TRAIN_SEED_OFFSET
+        train_base = adapter.first_seed("train")
 
         def collect(value, index):
             planned = [
@@ -556,7 +552,7 @@ def run(
                 latent_executor,
                 {ONLINE: value},
                 collection,
-                limit,
+                adapter,
                 config.online,
                 path=path_model,
                 realizer=follower,
@@ -594,7 +590,7 @@ def run(
         }
     else:
         values, rounds, labels, recipe = _load(
-            trained, regions_sha, model.latent_size, config
+            trained, regions_sha, model.latent_size, limit, config
         )
         weights_path = trained / OPTION_WEIGHTS
     if trained is None:
@@ -614,26 +610,31 @@ def run(
         resets = {
             "tasks": list(train_tasks),
             "seeds": [
-                SCENE.seed_base + TRAIN_SEED_OFFSET,
-                SCENE.seed_base
-                + TRAIN_SEED_OFFSET
+                adapter.first_seed("train"),
+                adapter.first_seed("train")
                 + config.online.rounds * config.online.episodes,
             ],
         }
     else:
         resets = json.loads((trained / "manifest.json").read_text())["training_resets"]
     if split == "train":
-        starts = training_starts(resets["tasks"], recipe["online"], tasks, repeats)
+        starts = training_starts(
+            resets["tasks"],
+            recipe["online"],
+            tasks,
+            repeats,
+            adapter.first_seed("train"),
+        )
         seeds = sorted({seed for _, seed in starts})
     else:
-        start_seed = SCENE.seed_base + SEED_OFFSETS[split]
+        start_seed = adapter.first_seed(split)
         seeds = list(range(start_seed, start_seed + repeats))
         starts = [(task, seed) for task in tasks for seed in seeds]
     write_json(
         out / "manifest.json",
         {
             "schema": SCHEMA,
-            "environment": SCENE.environment,
+            "environment": adapter.environment,
             "train_sha256": train.fingerprint,
             "versions": {
                 name: version(name) for name in ("ogbench", "mujoco", "torch")
@@ -688,7 +689,7 @@ def run(
         latent_executor,
         values,
         every,
-        limit,
+        adapter,
         bank=bank,
         path=path_model,
         realizer=follower,

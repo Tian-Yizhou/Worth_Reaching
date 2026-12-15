@@ -160,6 +160,52 @@ def test_corrected_values_carry_to_another_task(
     assert manifest["evaluation"]["tasks"] == [2]
 
 
+@pytest.mark.slow
+def test_the_scene_stages_run_cube_double_through_its_adapter(tmp_path):
+    """The executor, the regions run without evaluation and the planner with an
+    abstract world model take Cube Double with --env; its episodes end at 500."""
+    np = _scene_imports()
+    for suffix, seed in (("", 5), ("-val", 6)):
+        rng = np.random.default_rng(seed)
+        observations = rng.normal(size=(30, 37)).astype(np.float32)
+        # The cubes stay put within an episode, so its states pass the success test
+        # together.
+        observations[:15, 19:], observations[15:, 19:] = observations[0, 19:], 0
+        np.savez(
+            tmp_path / f"cube-double-play-v0{suffix}.npz",
+            observations=observations,
+            actions=rng.uniform(-1, 1, (30, 5)).astype(np.float32),
+            terminals=np.arange(30) % 15 == 14,
+        )
+    (tmp_path / "tiny.toml").write_text(
+        TINY.replace('tokenizer = "scene"', 'tokenizer = "cube-double"')
+    )
+    cube = ("--env", "cube-double", "--data-dir", tmp_path)
+    _run(
+        "scene-executor", "--out", tmp_path / "e", "--updates", 2, "--batch-size", 16,
+        *cube, *COMMON,
+    )  # fmt: skip
+    _run(
+        "scene-regions", "--executor", tmp_path / "e", "--out", tmp_path / "r",
+        "--config", tmp_path / "tiny.toml", *REGIONS, *cube, "--eval-repeats", 0,
+    )  # fmt: skip
+    _run(
+        "scene-options", "--regions", tmp_path / "r", "--out", tmp_path / "o",
+        "--abstract", "--abstract-outcome-pairs", 64, "--online-rounds", 0, *VALUES,
+        *cube, *COMMON, "--arms", "direct", "offline/fast_floor@0.001",
+    )  # fmt: skip
+    for run in ("e", "r", "o"):
+        assert (
+            _read(tmp_path / run / "manifest.json")["environment"] == "cube-double-v0"
+        )
+    assert "arms" not in _read(tmp_path / "r" / "summary.json")
+    manifest = _read(tmp_path / "o" / "manifest.json")
+    assert manifest["evaluation"]["action_limit"] == 500
+    assert manifest["evaluation"]["seeds"] == [43001]
+    summary = _read(tmp_path / "o" / "summary.json")
+    assert set(summary["arms"]) == {"direct", "offline/fast_floor@0.001"}
+
+
 # Two modules: an abstract world model plans with values on abstract latents, and a
 # path model, a region executor or a realizer follows the chosen subgoals.
 

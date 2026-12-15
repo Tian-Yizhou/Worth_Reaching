@@ -7,6 +7,9 @@ observations. It calibrates the arrival rules on validation windows and runs eve
 in closed loop from the official seeded resets, with direct execution as the floor.
 Scene has no privileged path planner, so there is no oracle ceiling.
 
+Other manipulation tasks come through their task adapter. Their runs train the models
+only (`repeats` 0): the arrival rules of the region arms are written for Scene.
+
 Native arrival at a declared target applies the official scene predicate and a 4 cm
 end-effector match after projecting the target's button states onto one-hot values.
 A target makes progress when more goal components (cube, drawer, window and the two
@@ -25,8 +28,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
-from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.evaluation import regions as shared
 from worth_reaching.evaluation.closed_loop import (
     ClosedLoop,
@@ -41,7 +44,6 @@ from worth_reaching.evaluation.closed_loop import (
 from worth_reaching.evaluation.scene_reachability import (
     arrived,
     matched_parts,
-    scene_success,
     snap_buttons,
 )
 from worth_reaching.models.continuous_completion import (
@@ -61,9 +63,9 @@ from worth_reaching.models.training import (
     save_weights,
     weights,
 )
-from worth_reaching.tasks.ogbench_manipulation.environment import Manipulation
 from worth_reaching.tasks.ogbench_manipulation.spec import (
     ACTION_SIZE,
+    BENCHMARKS,
     SCENE,
     SEED_OFFSETS,
 )
@@ -109,12 +111,13 @@ def load_executor(run: Path) -> tuple[GCIVL, dict]:
         raise ValueError(f"Expected a scene-executor run in {run}")
     settings = {k: v for k, v in manifest["executor"].items() if k != "kind"}
     config = GCIVLConfig(**settings)
-    model = GCIVL(SCENE.observation_size, SCENE.observation_size, ACTION_SIZE, config)
+    size = BENCHMARKS[manifest["environment"]].observation_size
+    model = GCIVL(size, size, ACTION_SIZE, config)
     restore_weights(model, load_weights(run / WEIGHTS_FILE)["executor"])
     return model, manifest
 
 
-def _train(train, validation, config: SceneRegionConfig, out: Path):
+def _train(train, validation, config: SceneRegionConfig, out: Path, adapter):
     completion_config = config.completion
     seed = completion_config.seed
     settings = dict(
@@ -133,9 +136,9 @@ def _train(train, validation, config: SceneRegionConfig, out: Path):
     outcomes = (
         label_outcomes(
             train,
-            scene_success,
+            adapter.success,
             completion_config.outcome_pairs,
-            max_budget=SCENE.action_limit,
+            max_budget=adapter.action_limit,
             rng=np.random.default_rng([seed, 804]),
         )
         if completion_config.representation == "predictive"
@@ -168,7 +171,7 @@ def _train(train, validation, config: SceneRegionConfig, out: Path):
         seed=seed,
         out=out / "checkpoints" / "latent-executor",
         goal_features=completion.encode_observations(train.observations),
-        reached=scene_success if config.latent_executor.success == "task" else None,
+        reached=adapter.success if config.latent_executor.success == "task" else None,
     )
     save_weights(
         out / WEIGHTS_FILE,
@@ -189,7 +192,7 @@ def _train(train, validation, config: SceneRegionConfig, out: Path):
     )
 
 
-def _load(models_run: Path, config: SceneRegionConfig):
+def _load(models_run: Path, config: SceneRegionConfig, observation_size: int):
     """Reuse the models of an earlier scene-regions run with the same recipe."""
     manifest = json.loads((models_run / "manifest.json").read_text())
     if manifest.get("schema") != SCHEMA:
@@ -214,7 +217,7 @@ def _load(models_run: Path, config: SceneRegionConfig):
         values["decoder"], config.region.sampling_steps
     )
     latent_policy = GCIVL(
-        SCENE.observation_size,
+        observation_size,
         config.completion.latent_size,
         ACTION_SIZE,
         config.latent_executor,
@@ -226,9 +229,9 @@ def _load(models_run: Path, config: SceneRegionConfig):
 _WORKER: dict = {}
 
 
-def _start_worker(models, executor, latent_policy, arms, config, limit):
+def _start_worker(models, executor, latent_policy, arms, config, adapter):
     torch.set_num_threads(1)
-    env = Manipulation(SCENE)
+    env = adapter.episodes()
 
     def check(observation, target, goal):
         snapped = snap_buttons(target)
@@ -241,7 +244,7 @@ def _start_worker(models, executor, latent_policy, arms, config, limit):
         models=models,
         arms=arms,
         config=config,
-        limit=limit,
+        limit=adapter.action_limit,
         controls=Controls(
             act=executor.act,
             act_latent=latent_policy.act,
@@ -259,7 +262,7 @@ def _play(batch: list[Episode]) -> list[dict]:
     limit = _WORKER["limit"]
     rows = []
     for episode in batch:
-        start = env.capture(episode.task, episode.seed)
+        observation, goal = env.reset(episode.task, episode.seed)
         policy = ClosedLoop(
             models,
             _WORKER["controls"],
@@ -271,9 +274,9 @@ def _play(batch: list[Episode]) -> list[dict]:
             region_samples=config.region_samples,
             action_size=ACTION_SIZE,
         )
-        observation, success, step = start.observation, False, 0
+        success, step = False, 0
         for step in range(1, limit + 1):
-            observation, success, done = env.step(policy(observation, start.goal))
+            observation, success, done = env.step(policy(observation, goal))
             if success or done:
                 break
         rows.append(record(episode, policy, success, step, step if success else None))
@@ -281,7 +284,7 @@ def _play(batch: list[Episode]) -> list[dict]:
 
 
 def run(
-    data_dir: Path,
+    adapter: TaskAdapter,
     executor_run: Path,
     out: Path,
     config: SceneRegionConfig,
@@ -292,32 +295,29 @@ def run(
     workers: int = 1,
     models_run: Path | None = None,
 ) -> dict:
-    if not 0 < repeats <= SEED_OFFSETS["test"] or workers < 1:
+    if not 0 <= repeats <= SEED_OFFSETS["test"] or workers < 1:
+        raise ValueError("Use repeats within the split and at least one worker")
+    if repeats and adapter.environment != SCENE.environment:
         raise ValueError(
-            "Use positive repeats within the split and at least one worker"
+            "The region arms' arrival rules are written for Scene: "
+            "use --eval-repeats 0 to train the models only"
         )
     config = replace(
-        config, completion=replace(config.completion, max_horizon=SCENE.action_limit)
+        config,
+        completion=replace(config.completion, max_horizon=adapter.action_limit),
     )
-    train, validation = (
-        load_state_archive(
-            data_dir / f"{SCENE.dataset}{suffix}.npz",
-            observation_size=SCENE.observation_size,
-            action_size=ACTION_SIZE,
-        )
-        for suffix in ("", "-val")
-    )
+    train, validation = adapter.demonstrations("train"), adapter.demonstrations("val")
     executor, executor_manifest = load_executor(executor_run)
     if executor_manifest["train_sha256"] != train.fingerprint:
-        raise ValueError("The executor was trained on a different Scene archive")
+        raise ValueError("The executor was trained on a different archive")
     out.mkdir(parents=True, exist_ok=False)
     if models_run is None:
         completion, decoder, latent_policy, validation_metrics = _train(
-            train, validation, config, out
+            train, validation, config, out, adapter
         )
     else:
         completion, decoder, latent_policy, validation_metrics = _load(
-            models_run, config
+            models_run, config, adapter.observation_size
         )
     models = RegionModels(completion, decoder)
     settings = dict(
@@ -341,14 +341,14 @@ def run(
     arms = shared.arms(
         thresholds, config.recall_levels, models.encode, config.bandwidth
     )
-    start_seed = SCENE.seed_base + SEED_OFFSETS[split]
+    start_seed = adapter.first_seed(split)
     seeds = list(range(start_seed, start_seed + repeats))
     weights_path = (models_run or out) / WEIGHTS_FILE
     write_json(
         out / "manifest.json",
         {
             "schema": SCHEMA,
-            "environment": SCENE.environment,
+            "environment": adapter.environment,
             "train_sha256": train.fingerprint,
             "validation_sha256": validation.fingerprint,
             "versions": {
@@ -367,7 +367,7 @@ def run(
                 "split": split,
                 "tasks": tasks,
                 "seeds": seeds,
-                "action_limit": SCENE.action_limit,
+                "action_limit": adapter.action_limit,
             },
             "native_arrival": "official scene predicate and 4 cm effector match "
             "after snapping target buttons to one-hot states",
@@ -380,13 +380,15 @@ def run(
         list(arms), seeds, sample_repeats=config.sample_repeats, tasks=tasks
     )
     shards = [planned[index::workers] for index in range(workers)]
-    with ProcessPoolExecutor(
-        len(shards),
-        mp_context=get_context("spawn"),
-        initializer=_start_worker,
-        initargs=(models, executor, latent_policy, arms, config, SCENE.action_limit),
-    ) as pool:
-        rows = [row for shard in pool.map(_play, shards) for row in shard]
+    rows = []
+    if planned:
+        with ProcessPoolExecutor(
+            len(shards),
+            mp_context=get_context("spawn"),
+            initializer=_start_worker,
+            initargs=(models, executor, latent_policy, arms, config, adapter),
+        ) as pool:
+            rows = [row for shard in pool.map(_play, shards) for row in shard]
     rows.sort(
         key=lambda row: (
             row["task"],
@@ -403,11 +405,14 @@ def run(
         "validation": validation_metrics,
         "arrival_calibration_validation": calibration,
         "evaluation_environment_steps": sum(row["steps"] for row in rows),
-        **summarize(rows),
-        "per_task": {
-            str(task): summarize([row for row in rows if row["task"] == task])
-            for task in tasks
-        },
     }
+    if rows:
+        summary |= {
+            **summarize(rows),
+            "per_task": {
+                str(task): summarize([row for row in rows if row["task"] == task])
+                for task in tasks
+            },
+        }
     write_json(out / "summary.json", summary)
     return summary

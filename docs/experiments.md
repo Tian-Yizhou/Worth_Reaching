@@ -17,6 +17,7 @@ Each row lists the experiment extra to pass to `uv sync --locked`. For model tra
 | [OGBench Scene](#run-state-based-ogbench-scene) | `ogbench` | Download the Scene play archive and run `scene-latent`. Add `scene-warp` for batched CUDA evaluation. |
 | [Latent options in Maze2D](#plan-with-latent-options-in-maze2d) | `pointmaze` | Reuse a frozen `pointmaze-latent` budget directory, then train the executor and option value and compare the planner with direct execution and the oracle. |
 | [Latent options in Scene](#plan-with-latent-options-in-scene) | `ogbench` | Reuse a `scene-regions` run's world model and latent executor, then fit the option value and compare the planner with direct execution. |
+| [Other manipulation tasks](#run-the-method-on-other-manipulation-tasks) | `ogbench` | Download the task's play archive and run the Scene stages with `--env`, e.g. `cube-double`. |
 
 Runs save model weights as PyTorch tensors in `weights.pt`.
 
@@ -506,6 +507,30 @@ uv run --no-sync wr scene-options --regions $run/regions $method --trained $run/
 ```
 
 `offline/fast_floor_route@0.001` shares the random streams of `offline/fast_floor@0.001`, so the two make the same decisions until their executors differ. `--unweighted` trains the ablation without contribution weights.
+
+### Run the method on other manipulation tasks
+
+`scene-executor`, `scene-regions`, `scene-options` and `scene-route-executor` take the task through its adapter with `--env` (default `scene`). The method's settings stay those of Scene. `cube-double` (OGBench Cube Double, 500 actions) has its own success test: every cube must be within 4 cm of its place in the goal. It also has its own tokenizer, set in `configs/cube/transformer.toml`. The region arms of `scene-regions` use Scene's arrival rules, so other tasks train the models with `--eval-repeats 0`. The dataset downloads like Scene's:
+
+```bash
+uv run --no-sync python -c 'import ogbench; ogbench.download_datasets(["cube-double-play-v0"], dataset_dir="results/datasets/ogbench")'
+S=7; run=results/cube/cube-$S
+method="--env cube-double --abstract --realize --goal-head --continuation policy --trial-share 0.2 \
+  --value-slots 4 --train-task 2 --train-task 3 --train-task 4 --train-task 5 --online-rounds 0"
+tasks="--task 1 --task 2 --task 3 --task 4 --task 5"
+uv run --no-sync wr scene-executor --env cube-double --seed $S --updates 1000000 \
+  --eval-repeats 20 --eval-workers 16 --out $run/executor
+uv run --no-sync wr scene-regions --env cube-double --seed $S --executor $run/executor \
+  --config configs/cube/transformer.toml --region-updates 20000 --region-width 512 \
+  --region-batch-size 512 --latent-normalize-goals --latent-success task \
+  --latent-goal-slots 4 --eval-repeats 0 --out $run/regions
+uv run --no-sync wr scene-options --regions $run/regions $method $tasks --eval-repeats 20 \
+  --eval-workers 16 --arms direct direct_latent offline/fast_floor@0.001 --out $run/offline
+uv run --no-sync wr scene-route-executor --env cube-double --trained $run/offline --out $run/route
+uv run --no-sync wr scene-options --regions $run/regions $method --trained $run/offline \
+  --realize-route $run/route $tasks --eval-repeats 20 --eval-workers 16 \
+  --arms offline/fast_floor_route@0.001 --out $run/route-dev
+```
 
 ### Compare native CPU and batched CUDA Scene evaluation
 

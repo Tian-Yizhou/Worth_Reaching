@@ -47,3 +47,12 @@ def test_babyai_bot_reaches_its_goal_observation_through_the_tokenizer():
     cells = features[mask & (kinds == 0)][:, :20]
     np.testing.assert_array_equal(cells.sum(1).numpy(), 3)
     assert (mask & (kinds == 1)).sum(1).eq(1).all()
+
+
+def test_cube_double_tokens_hold_the_arm_and_each_cube():
+    cube = tokenizer("cube-double")
+    observation = torch.arange(2 * 37, dtype=torch.float32).reshape(2, 37)
+    features, kinds, mask = cube(observation)
+    assert features.shape == (2, 3, 19) and mask.all()
+    assert kinds[0].tolist() == [0, 1, 1]
+    torch.testing.assert_close(features[1, 2, :9], observation[1, 28:])

@@ -33,6 +33,8 @@ class Episodes(Protocol):
 
 class TaskAdapter(Protocol):
     name: str
+    environment: str
+    """The environment's identifier, recorded in run manifests."""
     observation_size: int
     action_size: int
     action_limit: int
@@ -47,6 +49,10 @@ class TaskAdapter(Protocol):
     def demonstrations(self, split: str) -> ContinuousTrajectories:
         """Demonstrations of a split ("train" or "val"): observations, actions and the
         last row of each episode."""
+
+    def first_seed(self, split: str) -> int:
+        """The first reset seed of a split: "dev" and "test" for evaluation, "train"
+        for resets played while training."""
 
     def starts(self, split: str, repeats: int) -> list[tuple[int, int]]:
         """Evaluation starts of a split ("dev" or "test") as (task, seed)."""

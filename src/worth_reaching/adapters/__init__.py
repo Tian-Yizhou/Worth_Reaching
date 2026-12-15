@@ -1,7 +1,10 @@
 """Task adapters: each task's demonstrations, success test, sizes and evaluation
 episodes behind one interface (`base.TaskAdapter`), so the method is written once."""
 
-ADAPTERS = {"scene": "worth_reaching.adapters.scene:SceneAdapter"}
+ADAPTERS = {
+    "scene": "worth_reaching.adapters.scene:SceneAdapter",
+    "cube-double": "worth_reaching.adapters.cube:CubeDoubleAdapter",
+}
 
 
 def adapter(name: str, **settings):
