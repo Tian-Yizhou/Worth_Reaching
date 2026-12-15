@@ -1190,3 +1190,173 @@ def test_chain_values_value_every_route_point_as_a_chain_within_the_hop_limit():
     assert isinstance(goal, Option)
     with pytest.raises(ValueError):
         PlannerConfig(chain_values=True, chain=True)
+
+
+def test_event_chains_keep_key_changes_and_time_them_by_the_duration_model():
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from worth_reaching.planning.options import OptionPlanner, PlannerConfig
+
+    def hop_score(states, goals, budgets):
+        gap = np.abs(goals[:, 0] - states[:, 0])
+        p = np.where(gap <= 1, 1.0, 0.5 ** (gap - 1))
+        return np.stack((p, p))
+
+    planner = OptionPlanner.__new__(OptionPlanner)
+    planner.value = SimpleNamespace(hop_score=hop_score, g=object())
+    # Regions of radius 1; every hop takes 10 actions.
+    planner.completion = SimpleNamespace(
+        config=SimpleNamespace(max_action_budget=None, max_horizon=1000),
+        reach=lambda budget: torch.tensor([[1.0]]),
+        hop_durations=lambda origins, changes: np.full(len(origins), 10),
+    )
+    planner.step = 0
+    planner.config = PlannerConfig(chain=True, events=True, time_cost=0.0)
+    target, state = np.array([5.0], np.float32), np.zeros(1, np.float32)
+    # Route A changes region at 2 and at 4; route B never leaves the start's region.
+    routes = np.array(
+        [[[0.5], [2.0], [2.3], [4.0]], [[0.2], [0.4], [0.6], [0.8]]], np.float32
+    )
+    (chain,) = planner._event_chains(routes, 50, target, 0, state)
+    np.testing.assert_allclose(chain.latent, [2.0])
+    assert chain.duration == 10 and chain.span == 40
+    np.testing.assert_allclose(chain.rest, [[4.0]])
+    np.testing.assert_array_equal(chain.spans, [10, 30])
+    # Hops 2 -> 4 (gap 2: 0.5) and 4 -> 5 (1.0).
+    np.testing.assert_allclose(chain.tail, [0.5, 0.5])
+    with pytest.raises(ValueError):
+        PlannerConfig(events=True)
+
+
+def test_key_changes_cut_where_the_trajectory_leaves_the_anchor_region():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from worth_reaching.models.key_changes import key_changes
+
+    latents = np.array([[0.0], [0.5], [1.5], [1.8], [2.4], [3.0], [3.1]])
+    assert key_changes(latents, 1.0, 0, 6) == [2, 5]
+    assert key_changes(latents, 1.0, 3, 6) == [5]
+    assert key_changes(latents, 1.0, 0, 1) == []
+
+
+def test_dp_values_rank_candidates_by_reach_times_the_dp_value_after_them():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from worth_reaching.planning.options import Option, OptionPlanner, PlannerConfig
+
+    def hop_score(states, goals, budgets):
+        gap = np.abs(goals[:, 0] - states[:, 0])
+        p = np.where(gap <= 1, 1.0, 0.5 ** (gap - 1))
+        return np.stack((p, p))
+
+    # V*: halves with every unit left to the target, whatever the budget.
+    chains = SimpleNamespace(
+        heads=2,
+        score=lambda states, targets, budgets: np.stack(
+            [0.5 ** np.abs(targets[:, 0] - states[:, 0])] * 2
+        ),
+    )
+    planner = OptionPlanner.__new__(OptionPlanner)
+    planner.value = SimpleNamespace(
+        hop_score=hop_score, g=object(), goal_score=lambda *a: np.array([0.9, 0.9])
+    )
+    planner.chain_value = chains
+    planner.completion = SimpleNamespace(
+        config=SimpleNamespace(max_horizon=1000, queries=8)
+    )
+    planner.step = 0
+    planner.config = PlannerConfig(dp="reach_g", floor=True, time_cost=0.0)
+    state, target = np.zeros(1), np.array([4.0], np.float32)
+    options = [
+        Option(np.array([1.0], np.float32), 10, 0),
+        Option(np.array([3.0], np.float32), 30, 0),
+        Option(target, 90, 0, goal=True),
+    ]
+    heads = planner._score(state, target, options, 90)
+    # Reach 1 (1.0) then 0.5**3; reach 3 (0.25) then 0.5; the goal one hop of 90 - 80.
+    np.testing.assert_allclose(heads[0][:2], [0.125, 0.125])
+    np.testing.assert_allclose(heads[0][2], 0.125)  # gap 4 -> 0.5**3
+    planner.config = PlannerConfig(dp="reach_dp", dp_goal="oneshot", time_cost=0.0)
+    heads = planner._score(state, target, options, 90)
+    np.testing.assert_allclose(heads[0], [0.5 * 0.125, 0.125 * 0.5, 0.9])
+    with pytest.raises(ValueError):
+        PlannerConfig(dp="reach_g", chain=True)
+    with pytest.raises(ValueError):
+        PlannerConfig(dp="other")
+
+
+def test_chain_value_targets_take_the_held_out_best_and_iterate(tmp_path):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+
+    from worth_reaching.models.chain_value import (
+        ChainTargets,
+        ChainValue,
+        ChainValueConfig,
+        fit_round,
+        held_out_best,
+        round_targets,
+    )
+    from worth_reaching.models.training import load_weights, save_weights
+
+    # Head 0 alone loves candidate 0; the other heads prefer candidate 1, so head 0's
+    # target is its own value of candidate 1.
+    candidates = np.array([[[0.6, 0.2]], [[0.1, 0.6]], [[0.1, 0.9]]], np.float32)
+    np.testing.assert_allclose(held_out_best(candidates)[:, 0], [0.2, 0.6, 0.9])
+
+    rng = np.random.default_rng(0)
+    n, c, size = 64, 3, 4
+    data = ChainTargets(
+        states=rng.normal(size=(n, size)).astype(np.float32),
+        targets=rng.normal(size=(n, size)).astype(np.float32),
+        budgets=np.full(n, 100, np.int32),
+        other=np.zeros(n, bool),
+        first_points=rng.normal(size=(n, c, size)).astype(np.float32),
+        first_offsets=np.full(n, 10, np.int32),
+        first_hops=np.full((2, n, c), 0.5, np.float32),
+        products=np.full((2, n, c), 0.2, np.float32),
+    )
+    labels = round_targets(data, None)
+    np.testing.assert_allclose(labels, 0.2)
+    config = ChainValueConfig(updates=50, batch_size=16, width=16, depth=1)
+    value = fit_round(
+        data, labels, config, 750, 0, torch.device("cpu"), log=lambda _: None
+    )
+    # A later round adds candidates, hop 0.5 times the previous value: each head's
+    # target is one of its own candidate values.
+    later = round_targets(data, value)
+    tails = value.score(
+        data.first_points.reshape(-1, size), np.repeat(data.targets, c, 0), 90
+    ).reshape(2, n, c)
+    own = np.concatenate([data.products, 0.5 * tails], axis=-1)
+    assert later.shape == (2, n)
+    assert np.all(np.isclose(own, later[..., None], atol=1e-5).any(-1))
+    save_weights(tmp_path / "v.pt", value.weights)
+    again = ChainValue.from_weights(load_weights(tmp_path / "v.pt"))
+    np.testing.assert_allclose(
+        again.score(data.states, data.targets, data.budgets),
+        value.score(data.states, data.targets, data.budgets),
+        rtol=1e-5,
+    )
+
+
+def test_arms_that_need_a_further_model_run_only_when_named():
+    pytest.importorskip("torch")
+    from worth_reaching.evaluation.options import (
+        OptionRunConfig,
+        option_arms,
+        select_arms,
+    )
+    from worth_reaching.models.option_value import OptionValueConfig
+
+    arms = option_arms(
+        OptionRunConfig(value=OptionValueConfig(goal_head=True)), (), floor=True
+    )
+    further = {name for name in arms if "chain_events" in name or "dp_floor" in name}
+    assert len(further) == 4
+    assert list(select_arms(arms, None)) == [n for n in arms if n not in further]
+    assert set(select_arms(arms, tuple(further))) == further

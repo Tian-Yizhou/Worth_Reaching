@@ -258,16 +258,36 @@ def option_arms(
         valued = replace(fast, floor=True, chain_values=True)
         result[f"offline/fast_floor_chain@{cost:g}"] = (OFFLINE, valued)
         result[f"online/fast_floor_chain@{cost:g}"] = (ONLINE, valued)
+        # Chains of key changes, from a completion trained on them.
+        events = replace(follow, events=True)
+        result[f"offline/chain_events@{cost:g}"] = (OFFLINE, events)
+        # The single-step planner with a value trained by dynamic programming over
+        # subgoals (docs/value-dp.md); its candidates, floor and execution unchanged.
+        dp = replace(fast, floor=True, dp="reach_g")
+        result[f"offline/dp_floor@{cost:g}"] = (OFFLINE, dp)
+        result[f"offline/dp_floor_reach@{cost:g}"] = (
+            OFFLINE,
+            replace(dp, dp="reach_dp"),
+        )
+        result[f"offline/dp_floor_oneshot@{cost:g}"] = (
+            OFFLINE,
+            replace(dp, dp_goal="oneshot"),
+        )
     return result
 
 
 def select_arms(arms: dict[str, Arm], names: tuple[str, ...] | None) -> dict[str, Arm]:
-    """The named arms, in their usual order, or all of them.
+    """The named arms, in their usual order, or all that need no further model: the
+    key-change and DP-valued arms plan with models an ordinary run does not train.
 
     Workers should still receive every arm: an arm's random stream depends on its
     place among all arms, so a selection replays the same episodes."""
     if not names:
-        return arms
+        return {
+            name: (value, setting)
+            for name, (value, setting) in arms.items()
+            if isinstance(setting, str) or not (setting.events or setting.dp)
+        }
     unknown = set(names) - set(arms)
     if unknown:
         raise ValueError(f"Unknown arms: {', '.join(sorted(unknown))}")

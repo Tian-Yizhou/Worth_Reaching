@@ -362,6 +362,9 @@ class LearnedCompletion:
     reach: nn.Module | None = None
     """The predictive encoder's budget function `f(b)`: the logit of reaching a goal
     within `b` is `f(b) − ‖E(s) − E(g)‖`."""
+    durations: nn.Module | None = None
+    """For a completion of key changes (`models/key_changes.py`): the demonstrator's
+    log actions from one region's anchor to the next."""
 
     @classmethod
     def from_weights(
@@ -412,6 +415,13 @@ class LearnedCompletion:
             )
         if "reach" in values:
             reach = restore_weights(make_reach(), values["reach"]).requires_grad_(False)
+        durations = None
+        if "durations" in values:
+            from worth_reaching.models.key_changes import Durations
+
+            durations = restore_weights(
+                Durations(config.latent_size), values["durations"]
+            ).requires_grad_(False)
         return cls(
             config,
             codec,
@@ -422,6 +432,7 @@ class LearnedCompletion:
             flow_scale,
             goal_codec,
             reach,
+            durations,
         )
 
     @property
@@ -435,6 +446,8 @@ class LearnedCompletion:
             saved["goal_codec"] = weights(self.goal_codec)
         if self.reach is not None:
             saved["reach"] = weights(self.reach)
+        if self.durations is not None:
+            saved["durations"] = weights(self.durations)
         return saved
 
     @torch.no_grad()
@@ -477,6 +490,18 @@ class LearnedCompletion:
         scale = self.config.max_action_budget or self.config.max_horizon
         bias = float(self.reach(tensor([[budget / scale]]))[0, 0])
         return 1 / (1 + np.exp(distance - bias))
+
+    @torch.no_grad()
+    def hop_durations(self, origins: np.ndarray, changes: np.ndarray) -> np.ndarray:
+        """Actions (at least 1) the demonstrator takes from each origin's region to
+        each change, by the duration model."""
+        if self.durations is None:
+            raise ValueError("This completion has no duration model")
+        log = self.durations(
+            tensor(np.asarray(origins, np.float32)),
+            tensor(np.asarray(changes, np.float32)),
+        )
+        return np.maximum(np.rint(np.exp(log.numpy())), 1).astype(np.int64)
 
     @torch.no_grad()
     def encode_observations(
