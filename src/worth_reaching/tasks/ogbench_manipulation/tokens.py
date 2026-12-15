@@ -5,7 +5,8 @@ The state observation of OGBench Scene concatenates, in order: arm proprioceptio
 opening and contact; 19 features), the cube's position, quaternion and yaw cosine and
 sine (9), per button its one-hot state, position and velocity (4), and the drawer and
 window positions and velocities (2 each): 40 features, six tokens. Tokenizing slices
-that public vector, so existing archives need no re-collection.
+that public vector, so existing archives need no re-collection. Cube Double has the
+same proprioception and one cube block per cube: 37 features, three tokens.
 """
 
 from torch import Tensor
@@ -48,5 +49,23 @@ class SceneTokenizer(Tokenizer):
                 ("button", take(buttons, BUTTONS, BUTTON), None),
                 ("drawer", take(slides, 1, SLIDE), None),
                 ("window", take(slides + SLIDE, 1, SLIDE), None),
+            ],
+        )
+
+
+class CubeDoubleTokenizer(Tokenizer):
+    observation_size = PROPRIO + CUBE * 2
+    layout = TokenLayout(
+        (TokenType("proprio", PROPRIO), TokenType("cube", CUBE)), max_tokens=3
+    )
+
+    def forward(self, observations: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        self.check(observations)
+        lead = observations.shape[:-1]
+        return pack(
+            self.layout,
+            [
+                ("proprio", observations[..., None, :PROPRIO], None),
+                ("cube", observations[..., PROPRIO:].reshape(*lead, 2, CUBE), None),
             ],
         )

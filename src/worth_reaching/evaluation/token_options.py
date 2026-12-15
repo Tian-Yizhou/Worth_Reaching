@@ -30,8 +30,16 @@ import torch
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.data.ogbench import StateArchive, load_state_archive
 from worth_reaching.evaluation import options as shared
+from worth_reaching.evaluation.abstraction import (
+    AbstractConfig,
+    earlier_abstraction,
+    fit_abstraction,
+    load_abstraction,
+    save_abstraction,
+)
 from worth_reaching.evaluation.options import OFFLINE, ONLINE, OptionRunConfig
 from worth_reaching.models.continuous_completion import (
+    LEGACY_COMPLETION,
     BudgetedCompletionConfig,
     LearnedCompletion,
     fit,
@@ -56,6 +64,7 @@ from worth_reaching.models.training import (
     weights,
 )
 from worth_reaching.planning.options import OptionPlanner, surprise_threshold
+from worth_reaching.planning.paths import PathFollower
 
 SCHEMA = "token_options_v1"
 WEIGHTS_FILE = "weights.pt"
@@ -221,16 +230,25 @@ _WORKER: dict = {}
 
 
 def _start_worker(
-    task_name, completion, executor, values, arm_configs, online=None, bank=None
+    task_name,
+    completion,
+    executor,
+    values,
+    arm_configs,
+    online=None,
+    bank=None,
+    path=None,
 ):
     torch.set_num_threads(1)
     task = TASKS[task_name]
+    act = _one_hot(executor, task.action_size)
     _WORKER.update(
+        follower=None if path is None else PathFollower(path, act),
         bank=bank,
         task=task,
         env=task.goal_task(),
         completion=completion,
-        act=_one_hot(executor, task.action_size),
+        act=act,
         values=values,
         arms=arm_configs,
         online=online,
@@ -284,6 +302,7 @@ def _play(batch: list[tuple[str, int]], collect: bool = False):
             setting,
             action_size=worker["task"].action_size,
             bank=worker["bank"],
+            follower=worker["follower"],
         )
         online = worker.get("online")
         keep = shared.branching(online, arm, key) if collect else None
@@ -303,6 +322,7 @@ def _play(batch: list[tuple[str, int]], collect: bool = False):
                 env.restore,
                 _step(env),
                 worker["act"],
+                worker["follower"],
             )
             collected += more
             trials += tried
@@ -322,13 +342,23 @@ def _map(
     collect,
     online=None,
     bank=None,
+    path=None,
 ):
     shards = [planned[index::workers] for index in range(workers)]
     with ProcessPoolExecutor(
         len(shards),
         mp_context=get_context("spawn"),
         initializer=_start_worker,
-        initargs=(task_name, completion, executor, values, arm_configs, online, bank),
+        initargs=(
+            task_name,
+            completion,
+            executor,
+            values,
+            arm_configs,
+            online,
+            bank,
+            path,
+        ),
     ) as pool:
         results = list(pool.map(partial(_play, collect=collect), shards))
     return (
@@ -351,9 +381,13 @@ def run(
     archive_path: Path | None = None,
     trained: Path | None = None,
     arm_names: tuple[str, ...] | None = None,
+    abstraction: AbstractConfig | None = None,
 ) -> dict:
     """Train every stage and evaluate, or evaluate the models and values of `trained`
-    (an earlier run with the same recipe). `arm_names` evaluates only those arms."""
+    (an earlier run with the same recipe). `arm_names` evaluates only those arms.
+    `abstraction` adds an abstract world model for subgoals and values and a path
+    model the executor follows (`evaluation/abstraction.py`); the full world model and
+    the executor are trained or kept as without it."""
     task = TASKS[task_name]
     if archive_path is not None:
         task = replace(task, archive=str(archive_path))
@@ -387,6 +421,7 @@ def run(
             repeats=repeats,
             workers=workers,
             arm_names=arm_names,
+            abstraction=abstraction,
         )
     if world_model is None:
         model = train_world_model(task, train, validation, config, out)
@@ -424,6 +459,31 @@ def run(
             goal_features=latents,
             reached=task.reached if config.executor.success == "task" else None,
         )
+    full, path, abstract_entry = model, None, None
+    if abstraction is not None:
+        model, path = fit_abstraction(
+            full,
+            _windows(
+                train,
+                completion,
+                completion.windows,
+                np.random.default_rng([seed, 800]),
+            ),
+            _windows(validation, completion, 512, np.random.default_rng(801)),
+            train,
+            task.reached,
+            task.action_limit,
+            abstraction,
+            out / "checkpoints",
+        )
+        abstract_entry = save_abstraction(out, model, path, abstraction)
+        surprise = surprise_threshold(
+            model,
+            _windows(validation, completion, 512, np.random.default_rng(801)),
+            stream_seed(seed, 7200),
+            config.surprise_quantile,
+        )
+        latents = model.encode_observations(train.observations)
     options = label_options(
         train,
         task.reached,
@@ -460,6 +520,7 @@ def run(
             workers,
             True,
             config.online,
+            path=path,
         )
 
     online, rounds = shared.correct(
@@ -475,7 +536,7 @@ def run(
     values = {OFFLINE: offline, ONLINE: online}
     save_weights(
         out / WEIGHTS_FILE,
-        {"completion": world_model_weights(model), "executor": weights(executor)}
+        {"completion": world_model_weights(full), "executor": weights(executor)}
         | {name: weights(value) for name, value in values.items()},
     )
     labels = {
@@ -503,11 +564,13 @@ def run(
             "trained_run": None,
             "recipe": _recipe(config),
             "weights_sha256": sha256((out / WEIGHTS_FILE).read_bytes()).hexdigest(),
+            "abstraction": abstract_entry,
         },
         split=split,
         repeats=repeats,
         workers=workers,
         arm_names=arm_names,
+        path=path,
     )
 
 
@@ -524,7 +587,15 @@ def _recipe(config: TokenOptionConfig) -> dict:
 
 
 def _evaluate_trained(
-    task_name, task, train, validation, out, config, trained, **evaluation
+    task_name,
+    task,
+    train,
+    validation,
+    out,
+    config,
+    trained,
+    abstraction=None,
+    **evaluation,
 ) -> dict:
     """Evaluate the world model, executor and values of an earlier run."""
     manifest = json.loads((trained / "manifest.json").read_text())
@@ -532,7 +603,7 @@ def _evaluate_trained(
         raise ValueError(f"Expected a token-options run of {task_name} in {trained}")
     saved, recipe = manifest["recipe"], _recipe(config)
     if (
-        saved["completion"] != recipe["completion"]
+        LEGACY_COMPLETION | saved["completion"] != recipe["completion"]
         or saved["executor"] != recipe["executor"]
         or LEGACY_VALUE | saved["value"] != recipe["value"]
     ):
@@ -551,6 +622,10 @@ def _evaluate_trained(
         ),
         earlier["executor"],
     )
+    entry = earlier_abstraction(trained, abstraction is not None)
+    path = None
+    if entry is not None:
+        model, path = load_abstraction(entry, model)
     values = {
         name: restore_option_value(
             completion.latent_size, task.action_limit, config.value, earlier[name]
@@ -581,7 +656,9 @@ def _evaluate_trained(
             "trained_run": str(trained),
             "recipe": saved,
             "weights_sha256": manifest["weights_sha256"],
+            "abstraction": entry,
         },
+        path=path,
         **evaluation,
     )
 
@@ -604,8 +681,10 @@ def _evaluate(
     repeats,
     workers,
     arm_names,
+    path=None,
 ) -> dict:
-    """Play every arm on the evaluation resets and write the manifest and summary."""
+    """Play every arm on the evaluation resets and write the manifest and summary.
+    `model` is the world model the values read: the abstract one with a `path`."""
     evaluated = replace(config, planner=replace(config.planner, surprise=surprise))
     every = shared.option_arms(evaluated, (), floor=True)
     arm_configs = shared.select_arms(every, arm_names)
@@ -654,6 +733,7 @@ def _evaluate(
         workers,
         False,
         bank=bank,
+        path=path,
     )
     rows.sort(key=lambda row: (row["arm"], row["seed"]))
     with gzip.open(out / "attempts.jsonl.gz", "wt", encoding="utf-8") as stream:
