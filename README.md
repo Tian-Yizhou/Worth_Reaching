@@ -16,7 +16,7 @@ What to reach is decided in an abstract latent; how to reach it is generated in 
 4. **An executor in the real state space.** A tracker follows the keyframes. It is never asked to reach an abstract latent.
 5. **Revise and replan.** Online rounds correct the value with the agent's own outcomes, and the planner switches subgoals during execution when the value drops, the duration runs out or the observation leaves the predicted path.
 
-Handing a region or a generated latent directly to an executor failed in Scene, which is why the region is realized in the state space first. The earlier option planner, in which one executor pursues sampled latents directly, remains in the code for Maze2D, BabyAI and Craftax and as an ablation. [Research plan](docs/latent-subgoal-research.md) · [Model architecture](docs/model_architecture.md) · [Implementation plan](PLAN.md)
+Handing a region or a generated latent directly to an executor failed in Scene, which is why the region is realized in the state space first. The earlier option planner, in which one executor pursues sampled latents directly, remains in the code as an ablation. The current line plans over goal-conditioned chains of key changes (`wr key-chain`). [Research plan](docs/latent-subgoal-research.md) · [Model architecture](docs/model_architecture.md) · [Implementation plan](PLAN.md)
 
 ## Setup
 
@@ -26,10 +26,10 @@ Use Python 3.12 or later and uv. From the repository root, install the package a
 uv sync --locked --no-dev
 ```
 
-To install experiment dependencies, rerun the sync command with the extras for your task. For training, include `training-cpu` or `training` for CUDA on Linux. The command below sets up PointMaze with CPU training. [Experiment extras](docs/experiments.md#choose-a-workflow) · [Compute configuration](docs/experiments.md#compute-devices)
+To install experiment dependencies, rerun the sync command with the extras for your task. For training, include `training-cpu` or `training` for CUDA on Linux. The command below sets up OGBench with CPU training. [Experiment extras](docs/experiments.md#choose-a-workflow) · [Compute configuration](docs/experiments.md#compute-devices)
 
 ```bash
-uv sync --locked --no-dev --extra training-cpu --extra pointmaze
+uv sync --locked --no-dev --extra training-cpu --extra ogbench
 ```
 
 ## Quick start
@@ -38,7 +38,7 @@ The command format is `uv run --no-sync wr COMMAND [OPTIONS]`. Use `--help` to l
 
 ```bash
 uv run --no-sync wr --help
-uv run --no-sync wr pointmaze-latent --help
+uv run --no-sync wr scene-options --help
 ```
 
 Choose an experiment below for its data preparation and run commands.
@@ -60,12 +60,10 @@ The offline planner is weakest on Task 5 (38%). The online planner uses environm
 
 | Task | What you can test |
 | --- | --- |
-| [Dependency grid](docs/experiments.md#compare-ordered-targets-in-the-dependency-grid) | Measure the effect of target order and goal switches, then [compare learned selection](docs/experiments.md#learn-to-select-a-goal-from-terminal-outcomes) on latent and replay proposals. |
-| [Budgeted routes](docs/experiments.md#compose-latent-goals-under-action-budgets) | Compare latent goal composition and replay across budgets in a stochastic task with several routes to the same endpoint. |
-| [Selector comparison](docs/experiments.md#compare-selectors-on-matched-attempts) | Fit and compare selectors on a shared bank of matched attempts. |
-| [Maze2D / PointMaze](docs/experiments.md#run-the-diffuser-maze2d-pilots) | Train latent completion in U-Maze, Medium and Large, [plan with latent options](docs/experiments.md#plan-with-latent-options-in-maze2d) against direct tracking and a shortest-path oracle, and [test frozen energy](docs/experiments.md#test-latent-energy-against-terminal-success) against terminal success. |
-| [OGBench Scene](docs/experiments.md#run-state-based-ogbench-scene) | The main line: qualify a goal-conditioned executor on the official state-based goals, [plan with abstract regions realized in the state space](docs/experiments.md#plan-with-two-modules) and [evaluate on the test split](docs/experiments.md#evaluate-the-method-on-the-scene-test-split). |
-| [BabyAI and Craftax](docs/experiments.md#plan-with-tokenized-observations-in-babyai-and-craftax) | The option planner with tokenized observations. |
+| [OGBench Scene](docs/experiments.md#run-state-based-ogbench-scene) | The main line: qualify a goal-conditioned executor on the official state-based goals, [plan with abstract regions realized in the state space](docs/experiments.md#plan-with-two-modules), [plan over chains of key changes](docs/experiments.md#plan-over-chains-of-key-changes) and [evaluate on the test split](docs/experiments.md#evaluate-the-method-on-the-scene-test-split). |
+| [OGBench Cube Double](docs/experiments.md#run-the-method-on-other-manipulation-tasks) | The same stages through the task adapter (`--env cube-double`). |
+
+Earlier tasks (dependency grid, budgeted routes, Maze2D, BabyAI, Craftax) were removed on 2026-12-24; their code and results records remain in Git history and in [the research record](docs/latent-subgoal-research.md).
 
 ## Architecture
 
@@ -73,7 +71,7 @@ The Python package lives under `src/worth_reaching/`. Task adapters supply obser
 
 | Module | Responsibility |
 | --- | --- |
-| [`tasks/`](src/worth_reaching/tasks) | Own simulator adapters, task definitions, dataset loaders, and task-specific experiment code and scripts. |
+| [`adapters/`](src/worth_reaching/adapters), [`tasks/`](src/worth_reaching/tasks) | The task interface (demonstrations, success test, resets) and the OGBench manipulation environments and tokenizers. |
 | [`models/`](src/worth_reaching/models) | Encode observations, predict masked latent states, sample latent futures and state-space keyframes, fit executors and option values, and train or restore weights. |
 | [`data/`](src/worth_reaching/data) | Define shared trajectory and window formats, read OGBench state archives, and record experiment artifacts. |
 | [`planning/`](src/worth_reaching/planning) | Choose, pursue and interrupt subgoals with a budget-conditioned value, follow realized state-space keyframes, and pursue declared goals in the controlled tasks. |

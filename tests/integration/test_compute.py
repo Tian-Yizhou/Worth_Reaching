@@ -7,6 +7,16 @@ import pytest
 from worth_reaching.compute import ComputeConfig
 
 
+@pytest.fixture(autouse=True)
+def _restore_training_platform(monkeypatch):
+    """`apply` sets these in the process; restore them so later tests in the same
+    worker keep the CPU platform the test session selected."""
+    for name in ("WR_TRAINING_PLATFORM", "WR_TRAINING_GPU_COUNT"):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+        if not os.environ[name]:
+            monkeypatch.delenv(name)
+
+
 def test_gpu_allowlist_keeps_the_launchers_visibility(tmp_path, monkeypatch):
     path = tmp_path / "compute.toml"
     path.write_text('[compute]\nplatform = "gpu"\ngpus = [1, 0]\n', encoding="utf-8")

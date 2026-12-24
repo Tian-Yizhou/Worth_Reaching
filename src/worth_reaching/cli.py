@@ -13,24 +13,11 @@ from worth_reaching.recipes import (
     realize,
     region_executor,
 )
-from worth_reaching.tasks.budget_routes.cli import (
-    register_commands as register_budget_routes,
-)
-from worth_reaching.tasks.dependency_grid.cli import (
-    register_commands as register_dependency_grid,
-)
 from worth_reaching.tasks.ogbench_manipulation.spec import SCENE, TASKS
-from worth_reaching.tasks.pointmaze.cli import register_commands as register_pointmaze
-from worth_reaching.token_cli import register_commands as register_tokens
 
 EXPERIMENT_MODULES = {
-    "minigrid",
-    "craftax",
-    "jax",
     "gymnasium",
-    "gymnasium_robotics",
     "h5py",
-    "minari",
     "mujoco",
     "numpy",
     "ogbench",
@@ -41,56 +28,6 @@ def _devices(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.models.training import describe
 
     return describe()
-
-
-def _attempt_compare(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.attempt_selection import compare_attempt_banks
-
-    return compare_attempt_banks(args.train, args.dev, args.test, args.out, args.seed)
-
-
-def _manipulation_latent(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.ogbench_manipulation import ExecutorConfig, run
-    from worth_reaching.models.continuous_completion import CompletionConfig
-
-    return run(
-        SCENE,
-        args.data_dir,
-        args.out,
-        completion_recipe(
-            CompletionConfig(
-                windows=8000,
-                max_horizon=SCENE.action_limit,
-                codec_updates=350,
-                predictor_updates=1000,
-                flow_updates=450,
-            ),
-            args,
-        ),
-        ExecutorConfig(updates=args.executor_updates),
-        split=args.eval_split,
-        task=tuple(dict.fromkeys(args.task)) if args.task is not None else None,
-        repeats=args.eval_repeats,
-        limit=args.eval_steps,
-        resume=args.resume,
-        eval_workers=args.eval_workers,
-    )
-
-
-def _scene_reachability(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.scene_reachability import run
-
-    return run(
-        args.checkpoint,
-        args.data_dir / f"{SCENE.dataset}-val.npz",
-        args.out,
-        seed=args.seed,
-        offsets=args.offsets,
-        budgets=args.budgets,
-        cases_per_group=args.cases_per_group,
-        replay_from=args.replay_from,
-        waypoints=args.waypoints,
-    )
 
 
 def _task(args: argparse.Namespace):
@@ -222,23 +159,6 @@ def _key_chain(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
-def _scene_evaluate(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.ogbench_manipulation import evaluate_frozen_scene
-
-    return evaluate_frozen_scene(
-        args.checkpoint,
-        args.out,
-        tasks=tuple(dict.fromkeys(args.task)) if args.task is not None else TASKS,
-        split=args.eval_split,
-        repeats=args.eval_repeats,
-        limit=args.eval_steps,
-        backend=args.backend,
-        eval_workers=args.eval_workers,
-        batch_size=args.batch_size,
-        device=args.device,
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(prog="wr")
     parser.add_argument(
@@ -251,85 +171,6 @@ def main() -> None:
         "devices", help="Report the devices available for training"
     )
     devices.set_defaults(run=_devices, extra="training")
-    register_dependency_grid(commands)
-    register_budget_routes(commands)
-    pointmaze = register_pointmaze(commands)
-    register_tokens(commands)
-    scene = commands.add_parser(
-        "scene-latent",
-        help="Train and evaluate latent planning on state-based OGBench Scene",
-    )
-    scene.add_argument(
-        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
-    )
-    scene.add_argument("--out", type=Path, required=True)
-    scene.add_argument("--seed", type=int)
-    scene.add_argument("--windows", type=int)
-    scene.add_argument("--executor-updates", type=int, default=2500)
-    scene.add_argument("--codec-updates", type=int)
-    scene.add_argument("--predictor-updates", type=int)
-    scene.add_argument("--flow-updates", type=int)
-    scene.add_argument(
-        "--task",
-        type=int,
-        choices=TASKS,
-        action="append",
-        help="Select an official task (repeat to evaluate several in one run)",
-    )
-    scene.add_argument("--eval-split", choices=("dev", "test"), default="dev")
-    scene.add_argument("--eval-repeats", type=int, default=2)
-    scene.add_argument(
-        "--eval-workers",
-        type=int,
-        default=1,
-        help="Number of CPU processes for independent matched starts",
-    )
-    scene.add_argument(
-        "--eval-steps",
-        type=int,
-        help="Action limit (defaults to the official task limit)",
-    )
-    scene.set_defaults(run=_manipulation_latent, extra="ogbench")
-    reachability = commands.add_parser(
-        "scene-reachability", help="Probe a frozen Scene controller on achieved goals"
-    )
-    reachability.add_argument(
-        "--checkpoint", type=Path, required=True, help="Directory from scene-latent"
-    )
-    reachability.add_argument(
-        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
-    )
-    reachability.add_argument("--out", type=Path, required=True)
-    reachability.add_argument("--seed", type=int, default=803)
-    reachability.add_argument("--offsets", nargs="+", type=int, default=[16, 32, 64])
-    reachability.add_argument(
-        "--budgets", nargs="+", type=int, default=[16, 32, 64, 128]
-    )
-    reachability.add_argument("--cases-per-group", type=int, default=6)
-    reachability.add_argument(
-        "--waypoints", choices=("mixed", "drawer-insertion"), default="mixed"
-    )
-    reachability.add_argument(
-        "--replay-from",
-        type=Path,
-        help="Reuse recorded-action replays from an identical waypoint bank",
-    )
-    reachability.set_defaults(run=_scene_reachability, extra="ogbench")
-    evaluate = commands.add_parser(
-        "scene-evaluate",
-        help="Evaluate frozen Scene weights on CPU or batched CUDA physics",
-    )
-    evaluate.add_argument("--checkpoint", type=Path, required=True)
-    evaluate.add_argument("--out", type=Path, required=True)
-    evaluate.add_argument("--task", action="append", choices=TASKS, type=int)
-    evaluate.add_argument("--eval-split", choices=("dev", "test"), default="dev")
-    evaluate.add_argument("--eval-repeats", type=int, default=4)
-    evaluate.add_argument("--eval-steps", type=int, default=SCENE.action_limit)
-    evaluate.add_argument("--backend", choices=("cpu", "warp"), default="cpu")
-    evaluate.add_argument("--eval-workers", type=int, default=1)
-    evaluate.add_argument("--batch-size", type=int, default=16)
-    evaluate.add_argument("--device", default="cuda:0")
-    evaluate.set_defaults(run=_scene_evaluate, extra="ogbench")
     executor = commands.add_parser(
         "scene-executor",
         help="Train a GCIVL Scene executor and measure direct success on official tasks",
@@ -541,19 +382,7 @@ def main() -> None:
             default="scene",
             help="The task, through its adapter (default: scene)",
         )
-    comparison = commands.add_parser(
-        "attempt-compare", help="Fit and compare shared-bank selectors"
-    )
-    for split in ("train", "dev", "test"):
-        comparison.add_argument(f"--{split}", type=Path, required=True)
-    comparison.add_argument("--out", type=Path, required=True)
-    comparison.add_argument("--seed", type=int, default=43301)
-    comparison.set_defaults(run=_attempt_compare, extra="training")
-    for command in (pointmaze, scene):
-        command.add_argument(
-            "--resume", type=Path, help="Continue from a compatible Lightning run"
-        )
-    for command in (pointmaze, scene, scene_regions):
+    for command in (scene_regions,):
         command.add_argument(
             "--config", type=Path, help="TOML completion recipe with a [model] table"
         )
