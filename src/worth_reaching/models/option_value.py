@@ -416,6 +416,25 @@ class OptionValue(nn.Module):
         )
 
     @torch.no_grad()
+    def hop_score(
+        self, states: np.ndarray, goals: np.ndarray, budgets: np.ndarray
+    ) -> np.ndarray:
+        """G at time cost 0 of each (state, goal, budget) row: the probability of
+        reaching the goal within the budget, shape (heads, rows)."""
+        count = len(states)
+        return (
+            self.goal(
+                tensor(states),
+                tensor(goals),
+                tensor(np.asarray(budgets, dtype=np.float32)),
+                tensor(np.zeros(count)),
+            )
+            .clamp(0.0, 1.0)
+            .numpy()
+            .astype(np.float64)
+        )
+
+    @torch.no_grad()
     def score(
         self,
         state: np.ndarray,

@@ -36,7 +36,10 @@ def test_pointmaze_conditions_on_budget_without_extending_queries():
     ("task", "environment", "action_limit"),
     [
         ("umaze", "PointMaze_UMaze-v3", 300),
-        ("medium", "PointMaze_Medium-v3", 600),
+        # Medium also chains the energy, regions and options commands.
+        pytest.param(
+            "medium", "PointMaze_Medium-v3", 600, marks=pytest.mark.slow, id="medium"
+        ),
         ("large", "PointMaze_Large-v3", 800),
     ],
 )

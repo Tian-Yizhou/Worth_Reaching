@@ -1,9 +1,9 @@
-"""Qualify a goal-conditioned Scene executor on the official tasks.
+"""Qualify a goal-conditioned executor on the official tasks of a manipulation task.
 
-The executor is trained on the Scene play archive and evaluated by tracking the
-official goal observation from seeded resets until the native success event or the
-action limit. Direct success that stays above zero is a precondition for any
-comparison of intermediate goals in Scene.
+The executor is trained on the task adapter's play archive (Scene by default) and
+evaluated by tracking the official goal observation from seeded resets until the
+native success event or the action limit. Direct success that stays above zero is a
+precondition for any comparison of intermediate goals.
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -18,8 +18,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
-from worth_reaching.data.ogbench import load_state_archive
 from worth_reaching.models.gcivl import GCIVL, GCIVLConfig, fit_gcivl
 from worth_reaching.models.training import (
     WEIGHTS_FILE,
@@ -29,35 +29,28 @@ from worth_reaching.models.training import (
     save_weights,
     weights,
 )
-from worth_reaching.tasks.ogbench_manipulation.environment import Manipulation
-from worth_reaching.tasks.ogbench_manipulation.spec import (
-    ACTION_SIZE,
-    SCENE,
-    SEED_OFFSETS,
-)
+from worth_reaching.tasks.ogbench_manipulation.spec import SEED_OFFSETS
 
 SCHEMA = "scene_executor_v1"
 
 
-def _restore(weights_path: Path, config: GCIVLConfig) -> GCIVL:
-    model = GCIVL(SCENE.observation_size, SCENE.observation_size, ACTION_SIZE, config)
+def _restore(weights_path: Path, config: GCIVLConfig, adapter: TaskAdapter) -> GCIVL:
+    size = adapter.observation_size
+    model = GCIVL(size, size, adapter.action_size, config)
     return restore_weights(model, load_weights(weights_path)["executor"])
 
 
-def _rollouts(cases, *, weights_path: Path, config: GCIVLConfig, limit: int):
+def _rollouts(cases, *, weights_path: Path, config: GCIVLConfig, adapter: TaskAdapter):
     torch.set_num_threads(1)
-    model = _restore(weights_path, config)
-    env = Manipulation(SCENE)
+    model = _restore(weights_path, config, adapter)
+    env = adapter.episodes()
     results = []
     try:
         for task, seed in cases:
-            start = env.capture(task, seed)
-            observation = start.observation
+            observation, goal = env.reset(task, seed)
             success, step = False, 0
-            for step in range(1, limit + 1):
-                observation, success, done = env.step(
-                    model.act(observation, start.goal)
-                )
+            for step in range(1, adapter.action_limit + 1):
+                observation, success, done = env.step(model.act(observation, goal))
                 if success or done:
                     break
             results.append(
@@ -92,7 +85,7 @@ def _offline_metrics(model: GCIVL, archive, rng: np.random.Generator) -> dict:
 
 
 def run(
-    data_dir: Path,
+    adapter: TaskAdapter,
     out: Path,
     config: GCIVLConfig,
     *,
@@ -107,20 +100,15 @@ def run(
         raise ValueError(
             "Use positive repeats within the split and at least one worker"
         )
-    train, validation = (
-        load_state_archive(
-            data_dir / f"{SCENE.dataset}{suffix}.npz",
-            observation_size=SCENE.observation_size,
-            action_size=ACTION_SIZE,
-        )
-        for suffix in ("", "-val")
-    )
+    if not set(tasks) <= set(adapter.tasks):
+        raise ValueError(f"Use official tasks of {adapter.environment}")
+    train, validation = adapter.demonstrations("train"), adapter.demonstrations("val")
     out.mkdir(parents=True, exist_ok=False)
-    start_seed = SCENE.seed_base + SEED_OFFSETS[split]
+    start_seed = adapter.first_seed(split)
     seeds = list(range(start_seed, start_seed + repeats))
     model = fit_gcivl(
         train,
-        ACTION_SIZE,
+        adapter.action_size,
         config,
         seed=seed,
         out=out / "checkpoints" / "executor",
@@ -133,7 +121,7 @@ def run(
         out / "manifest.json",
         {
             "schema": SCHEMA,
-            "environment": SCENE.environment,
+            "environment": adapter.environment,
             "executor": {"kind": "gcivl", **asdict(config)},
             "seed": seed,
             "train_sha256": train.fingerprint,
@@ -150,7 +138,7 @@ def run(
     cases = list(product(tasks, seeds))
     shards = [cases[index::eval_workers] for index in range(eval_workers)]
     evaluate = partial(
-        _rollouts, weights_path=weights_path, config=config, limit=SCENE.action_limit
+        _rollouts, weights_path=weights_path, config=config, adapter=adapter
     )
     with ProcessPoolExecutor(len(shards), mp_context=get_context("spawn")) as pool:
         episodes = sorted(

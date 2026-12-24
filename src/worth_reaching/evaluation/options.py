@@ -100,6 +100,10 @@ class OptionRunConfig:
     surprise_quantile: float = 0.95
     bank: int = 200_000
     """Encoded archive states the snapping arms choose from."""
+    chain_budgets: tuple[float, ...] = (1.0, 0.6, 0.4, 0.25, 0.15)
+    """Budget fractions the chain arms propose whole chains under."""
+    chain_samples: int = 32
+    """Chains sampled per budget fraction at a decision."""
 
     def __post_init__(self) -> None:
         if self.online.trial_share > 0 and not self.value.goal_head:
@@ -115,6 +119,8 @@ class OptionRunConfig:
             or not set(self.eval_costs) <= set(self.value.time_costs)
             or not 0 < self.surprise_quantile < 1
             or self.bank < 1
+            or not self.chain_budgets
+            or self.chain_samples < 1
         ):
             raise ValueError(
                 "Evaluate time costs the value was trained on, with a surprise "
@@ -228,16 +234,85 @@ def option_arms(
             result[f"online/fast_{name}@{cost:g}"] = (ONLINE, replace(fast, **change))
         # Last, so that the earlier arms keep their random streams.
         result[f"offline/fast_floor@{cost:g}"] = (OFFLINE, replace(fast, floor=True))
+    if config.value.goal_head:
+        # Whole chains valued by their hops (docs/chain-planner.md); after every
+        # other arm for the same reason.
+        chain = replace(
+            planner,
+            time_cost=cost,
+            proposal_budgets=config.chain_budgets,
+            samples=config.chain_samples,
+            chain=True,
+        )
+        result[f"offline/chain@{cost:g}"] = (OFFLINE, chain)
+        result[f"online/chain@{cost:g}"] = (ONLINE, chain)
+        follow = replace(chain, follow=True)
+        result[f"offline/chain_follow@{cost:g}"] = (OFFLINE, follow)
+        result[f"online/chain_follow@{cost:g}"] = (ONLINE, follow)
+        # An ablation of the chain planner: the single long-range value after the
+        # current point.
+        direct = replace(follow, chain_value="direct")
+        result[f"offline/chain_direct@{cost:g}"] = (OFFLINE, direct)
+        # The option planner with its long-range estimates replaced by chain values
+        # (docs/chain-planner.md): its candidates, floor and execution, unchanged.
+        valued = replace(fast, floor=True, chain_values=True)
+        result[f"offline/fast_floor_chain@{cost:g}"] = (OFFLINE, valued)
+        result[f"online/fast_floor_chain@{cost:g}"] = (ONLINE, valued)
+        # Chains of key changes, from a completion trained on them.
+        events = replace(follow, events=True)
+        result[f"offline/chain_events@{cost:g}"] = (OFFLINE, events)
+        # The single-step planner with a value trained by dynamic programming over
+        # subgoals (docs/value-dp.md); its candidates, floor and execution unchanged.
+        dp = replace(fast, floor=True, dp="reach_g")
+        result[f"offline/dp_floor@{cost:g}"] = (OFFLINE, dp)
+        result[f"offline/dp_floor_reach@{cost:g}"] = (
+            OFFLINE,
+            replace(dp, dp="reach_dp"),
+        )
+        result[f"offline/dp_floor_oneshot@{cost:g}"] = (
+            OFFLINE,
+            replace(dp, dp_goal="oneshot"),
+        )
+    if floor:
+        # The single-step planner whose chosen subgoal is followed along its whole
+        # route by the route executor (models/route_executor.py); it shares the
+        # stream of `offline/fast_floor` (see `stream_index`).
+        result[f"offline/fast_floor_route@{cost:g}"] = (
+            OFFLINE,
+            replace(fast, floor=True, route=True),
+        )
     return result
 
 
+def stream_index(arms: dict[str, Arm], name: str) -> int:
+    """The arm's random stream: its place among all arms. An arm that follows whole
+    routes shares the stream of the same planner without them, so both make the same
+    decisions until their executors differ: a paired comparison."""
+    value, setting = arms[name]
+    if not isinstance(setting, str) and setting.route:
+        plain = replace(setting, route=False)
+        name = next(
+            other
+            for other, (kept, configured) in arms.items()
+            if kept == value and configured == plain
+        )
+    return list(arms).index(name)
+
+
 def select_arms(arms: dict[str, Arm], names: tuple[str, ...] | None) -> dict[str, Arm]:
-    """The named arms, in their usual order, or all of them.
+    """The named arms, in their usual order, or all that need no further model: the
+    key-change, DP-valued and route arms plan with models an ordinary run does not
+    train.
 
     Workers should still receive every arm: an arm's random stream depends on its
     place among all arms, so a selection replays the same episodes."""
     if not names:
-        return arms
+        return {
+            name: (value, setting)
+            for name, (value, setting) in arms.items()
+            if isinstance(setting, str)
+            or not (setting.events or setting.dp or setting.route)
+        }
     unknown = set(names) - set(arms)
     if unknown:
         raise ValueError(f"Unknown arms: {', '.join(sorted(unknown))}")
@@ -420,7 +495,10 @@ def settings(args: argparse.Namespace) -> dict:
             direct_first=args.direct_first,
         ),
         "planner": PlannerConfig(
-            samples=args.samples, risk=args.risk, margin=args.margin
+            samples=args.samples,
+            risk=args.risk,
+            margin=args.margin,
+            arrival=args.arrival,
         ),
         "fast_budgets": tuple(args.fast_budgets),
         "eval_costs": tuple(args.eval_costs),
@@ -541,6 +619,8 @@ class Branch:
     others: tuple = ()
     """The other sampled candidates valued above the goal here, best first, as
     (latent, duration) pairs."""
+    history: tuple = ()
+    """The planner's history at the decision, for a follower's path model."""
 
 
 def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
@@ -566,6 +646,7 @@ def branch_point(policy: OptionPlanner, snapshot, observation) -> Branch:
         int(option.duration),
         not decision["goal"] and not decision["explored"],
         others,
+        tuple(policy.history),
     )
 
 
@@ -579,21 +660,31 @@ def restored_trials(
     limit: int,
     stride: int,
     candidates: int = 1,
+    follower=None,
 ) -> tuple[list[OptionAttempts], list[Returns], int]:
     """From each kept decision state: pursue the goal uninterrupted for the remaining
     budget; where the value chose a subgoal, commit to it for its whole duration (an
     attempt with its real landing), then pursue the goal from the landing; and commit
     to the next-ranked candidates valued above the goal, up to `candidates` subgoals in
     all, each an attempt with its real landing. Returns the attempts, the goal trials
-    and the environment steps spent."""
+    and the environment steps spent. With a `follower`, a subgoal is pursued along a
+    generated path and the goal by its full encoding."""
     target = encode(goal[None])[0]
+    pursued = target if follower is None else follower.encode(goal)
     attempts, trials, spent = [], [], 0
 
-    def commit(branch, latent, duration, remaining):
+    def commit(branch, latent, duration, remaining, order=0):
         restore(branch.snapshot)
         commanded = min(duration, remaining)
+        executor = (
+            act
+            if follower is None
+            else follower.pursuer(
+                branch.history, latent, commanded, branch.step * 64 + order
+            )
+        )
         trajectory, first, done = pursue(
-            step, act, branch.observation, latent, commanded
+            step, executor, branch.observation, latent, commanded
         )
         ran = len(trajectory) - 1
         states = encode(np.stack([branch.observation, trajectory[-1]]))
@@ -614,7 +705,7 @@ def restored_trials(
     for branch in branches:
         remaining = limit - branch.step
         restore(branch.snapshot)
-        trajectory, first, _ = pursue(step, act, branch.observation, target, remaining)
+        trajectory, first, _ = pursue(step, act, branch.observation, pursued, remaining)
         spent += len(trajectory) - 1
         trials.append(goal_trials(encode, trajectory, goal, first, remaining, stride))
         if branch.subgoal:
@@ -624,14 +715,16 @@ def restored_trials(
             spent += ran
             if first is None and not done and ran < remaining:
                 follow, reached, _ = pursue(
-                    step, act, trajectory[-1], target, remaining - ran
+                    step, act, trajectory[-1], pursued, remaining - ran
                 )
                 spent += len(follow) - 1
                 trials.append(
                     goal_trials(encode, follow, goal, reached, remaining - ran, stride)
                 )
-        for latent, duration in branch.others[: candidates - branch.subgoal]:
-            spent += commit(branch, latent, duration, remaining)[3]
+        for order, (latent, duration) in enumerate(
+            branch.others[: candidates - branch.subgoal], start=1
+        ):
+            spent += commit(branch, latent, duration, remaining, order)[3]
     return attempts, trials, spent
 
 
@@ -659,6 +752,7 @@ def collect_episode(
     restore=None,
     step: Step | None = None,
     act=None,
+    follower=None,
 ) -> tuple[list[OptionAttempts], list[Returns], int]:
     """What one training episode teaches the value: the planner's attempts, goal
     trials along an uninterrupted goal pursuit (with a goal head), the greedy
@@ -687,6 +781,7 @@ def collect_episode(
             limit,
             stride,
             online.trial_candidates if online is not None else 1,
+            follower,
         )
         collected += more
         trials += tried

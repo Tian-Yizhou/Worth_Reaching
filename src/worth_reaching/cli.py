@@ -5,7 +5,14 @@ import json
 from pathlib import Path
 
 from worth_reaching.compute import ComputeConfig
-from worth_reaching.recipes import add_option_arguments, completion_recipe
+from worth_reaching.recipes import (
+    abstraction,
+    add_abstraction_arguments,
+    add_option_arguments,
+    completion_recipe,
+    realize,
+    region_executor,
+)
 from worth_reaching.tasks.budget_routes.cli import (
     register_commands as register_budget_routes,
 )
@@ -86,12 +93,18 @@ def _scene_reachability(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
+def _task(args: argparse.Namespace):
+    from worth_reaching.adapters import adapter
+
+    return adapter(args.env, data_dir=args.data_dir)
+
+
 def _scene_executor(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.scene_executor import run
     from worth_reaching.models.gcivl import GCIVLConfig
 
     return run(
-        args.data_dir,
+        _task(args),
         args.out,
         GCIVLConfig(updates=args.updates, batch_size=args.batch_size),
         seed=args.seed,
@@ -132,7 +145,7 @@ def _scene_regions(args: argparse.Namespace) -> dict[str, object]:
         sample_repeats=args.sample_repeats,
     )
     return run(
-        args.data_dir,
+        _task(args),
         args.executor,
         args.out,
         config,
@@ -149,7 +162,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.scene_options import SceneOptionConfig, run
 
     return run(
-        args.data_dir,
+        _task(args),
         args.regions,
         args.out,
         SceneOptionConfig(**settings(args)),
@@ -162,6 +175,22 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         online_from=args.online_from,
         train_tasks=tuple(dict.fromkeys(args.train_task)) if args.train_task else None,
         arm_names=tuple(args.arms) if args.arms else None,
+        abstraction=abstraction(args),
+        region_executor=region_executor(args),
+        realize=realize(args),
+    )
+
+
+def _scene_route_executor(args: argparse.Namespace) -> dict[str, object]:
+    from worth_reaching.evaluation.route_executor import run
+
+    return run(
+        args.trained,
+        args.out,
+        _task(args),
+        updates=args.updates,
+        weighted=not args.unweighted,
+        same_updates=args.same_updates,
     )
 
 
@@ -400,7 +429,44 @@ def main() -> None:
         "--arms", nargs="+", help="Evaluate only these arms, e.g. direct_latent"
     )
     add_option_arguments(scene_options)
+    add_abstraction_arguments(scene_options)
     scene_options.set_defaults(run=_scene_options, extra="ogbench")
+    route_executor = commands.add_parser(
+        "scene-route-executor",
+        help="Train the executor that follows a chosen subgoal's whole route",
+    )
+    route_executor.add_argument(
+        "--trained",
+        type=Path,
+        required=True,
+        help="A scene-options run with an abstract world model and a realizer",
+    )
+    route_executor.add_argument("--out", type=Path, required=True)
+    route_executor.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    route_executor.add_argument("--updates", type=int, default=100_000)
+    route_executor.add_argument(
+        "--same-updates",
+        type=int,
+        default=4000,
+        help="Updates of the network that finds key changes",
+    )
+    route_executor.add_argument(
+        "--unweighted",
+        action="store_true",
+        help="Ablation: demonstrations not weighted by contribution",
+    )
+    route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
+    from worth_reaching.adapters import ADAPTERS
+
+    for command in (executor, scene_regions, scene_options, route_executor):
+        command.add_argument(
+            "--env",
+            choices=sorted(ADAPTERS),
+            default="scene",
+            help="The task, through its adapter (default: scene)",
+        )
     comparison = commands.add_parser(
         "attempt-compare", help="Fit and compare shared-bank selectors"
     )

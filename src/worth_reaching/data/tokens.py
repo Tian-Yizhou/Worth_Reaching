@@ -105,6 +105,10 @@ def one_hot_tokens(count: int, values: Tensor) -> Tensor:
 
 TOKENIZERS = {
     "scene": ("worth_reaching.tasks.ogbench_manipulation.tokens", "SceneTokenizer"),
+    "cube-double": (
+        "worth_reaching.tasks.ogbench_manipulation.tokens",
+        "CubeDoubleTokenizer",
+    ),
     "babyai": ("worth_reaching.tasks.babyai.tokens", "BabyAITokenizer"),
     "craftax": ("worth_reaching.tasks.craftax.tokens", "CraftaxTokenizer"),
 }

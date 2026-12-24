@@ -1,6 +1,7 @@
 import gzip
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -119,166 +120,145 @@ def test_gcivl_standardizes_goals_by_training_statistics(tmp_path):
     assert torch.equal(raw.normalize(goal), goal)
 
 
-def test_scene_executor_cli_trains_and_scores_official_tasks(tmp_path):
+# The Scene command line, one stage per test. Each stage builds on the runs before it,
+# which the `stage` fixture builds once per session. Commands that train evaluate every
+# arm; commands that check reuse evaluate only the arms they compare.
+WORKERS = ("--eval-workers", 32)
+REUSED_ARMS = ("--arms", "direct", "direct_latent", "online/fast@0.001")
+OPTIONS = (
+    "--task", 2, "--eval-repeats", 1, *WORKERS, "--value-updates", 2,
+    "--value-options", 64, "--value-heads", 2, "--online-rounds", 1,
+    "--online-episodes", 2, "--online-updates", 2, "--samples", 2,
+)  # fmt: skip
+SMOKE = Path("configs/pointmaze/completion-smoke.toml")
+REGIONS = (
+    "--latent-updates", 2, "--latent-batch-size", 16, "--region-updates", 2, "--decoder-windows", 8,
+    "--task", 2, "--eval-repeats", 1, "--sample-repeats", 1, "--recall-levels", 0.75,
+    "--region-samples", 4,
+)  # fmt: skip
+
+
+def _wr(*arguments):
+    subprocess.run(["wr", *map(str, arguments)], check=True, capture_output=True)
+
+
+def _read(path):
+    return json.loads(path.read_text())
+
+
+@pytest.fixture
+def scene_executor(stage):
     np = pytest.importorskip("numpy")
     pytest.importorskip("ogbench")
     pytest.importorskip("torch")
-    for suffix, seed in (("", 5), ("-val", 6)):
-        _archive(np, tmp_path / f"scene-play-v0{suffix}.npz", seed)
-    out = tmp_path / "executor"
-    subprocess.run(
-        [
-            "wr",
-            "scene-executor",
-            "--data-dir",
-            tmp_path,
-            "--out",
-            out,
-            "--updates",
-            "2",
-            "--batch-size",
-            "16",
-            "--task",
-            "2",
-            "--eval-repeats",
-            "1",
-            "--eval-workers",
-            "1",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    manifest = json.loads((out / "manifest.json").read_text())
+
+    def build(path):
+        for suffix, seed in (("", 5), ("-val", 6)):
+            _archive(np, path / f"scene-play-v0{suffix}.npz", seed)
+        _wr(
+            "scene-executor", "--data-dir", path, "--out", path / "executor",
+            "--updates", 2, "--batch-size", 16, "--task", 2, "--eval-repeats", 1,
+            "--eval-workers", 1,
+        )  # fmt: skip
+
+    return stage("gcivl-scene-executor", build)
+
+
+@pytest.fixture
+def scene_regions(stage, scene_executor):
+    def build(path):
+        _wr(
+            "scene-regions", "--executor", scene_executor / "executor", "--data-dir",
+            scene_executor, "--out", path / "regions", *REGIONS, "--config", SMOKE,
+            *WORKERS,
+        )  # fmt: skip
+
+    return stage("gcivl-scene-regions", build) / "regions"
+
+
+@pytest.fixture
+def scene_predictive_regions(stage, scene_executor):
+    """Regions whose encoder is trained on the task's success test, which gives the
+    completion the outcome head that chain arms need to skip reached points."""
+
+    def build(path):
+        config = path / "predictive.toml"
+        config.write_text(
+            f'{SMOKE.read_text()}representation = "predictive"\noutcome_pairs = 64\n'
+        )
+        _wr(
+            "scene-regions", "--executor", scene_executor / "executor", "--data-dir",
+            scene_executor, "--out", path / "regions", *REGIONS, "--config", config,
+            "--latent-success", "task", *WORKERS,
+        )  # fmt: skip
+
+    return stage("gcivl-scene-predictive-regions", build) / "regions"
+
+
+@pytest.fixture
+def scene_options(stage, scene_executor, scene_regions):
+    def build(path):
+        _wr(
+            "scene-options", "--regions", scene_regions, "--out", path / "options",
+            "--data-dir", scene_executor, *OPTIONS,
+        )  # fmt: skip
+
+    return stage("gcivl-scene-options", build) / "options"
+
+
+@pytest.fixture
+def scene_posterior(stage, scene_executor, scene_regions, scene_options):
+    def build(path):
+        _wr(
+            "scene-options", "--regions", scene_regions, "--offline-from",
+            scene_options, "--out", path / "posterior", "--data-dir", scene_executor,
+            *OPTIONS, "--posterior",
+        )  # fmt: skip
+
+    return stage("gcivl-scene-posterior", build) / "posterior"
+
+
+@pytest.mark.slow
+def test_scene_executor_cli_trains_and_scores_official_tasks(scene_executor):
+    out = scene_executor / "executor"
+    manifest = _read(out / "manifest.json")
     assert manifest["executor"]["kind"] == "gcivl"
     assert manifest["evaluation"]["seeds"] == [43001]
-    (episode,) = json.loads((out / "episodes.json").read_text())
+    (episode,) = _read(out / "episodes.json")
     assert (episode["task"], episode["seed"]) == (2, 43001)
-    summary = json.loads((out / "summary.json").read_text())
-    assert set(summary["per_task"]) == {"2"}
+    assert set(_read(out / "summary.json")["per_task"]) == {"2"}
 
-    regions = tmp_path / "regions"
-    subprocess.run(
-        [
-            "wr",
-            "scene-regions",
-            "--executor",
-            out,
-            "--data-dir",
-            tmp_path,
-            "--out",
-            regions,
-            "--config",
-            "configs/pointmaze/completion-smoke.toml",
-            "--latent-updates",
-            "2",
-            "--latent-batch-size",
-            "16",
-            "--region-updates",
-            "2",
-            "--decoder-windows",
-            "8",
-            "--task",
-            "2",
-            "--eval-repeats",
-            "1",
-            "--sample-repeats",
-            "1",
-            "--recall-levels",
-            "0.75",
-            "--region-samples",
-            "4",
-            "--eval-workers",
-            "2",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    manifest = json.loads((regions / "manifest.json").read_text())
+
+@pytest.mark.slow
+def test_scene_regions_cli_scores_arms_and_reuses_its_models(
+    scene_executor, scene_regions, tmp_path
+):
+    manifest = _read(scene_regions / "manifest.json")
     assert manifest["evaluation"]["tasks"] == [2]
     assert manifest["regions"]["completion"]["max_horizon"] == 750
-    summary = json.loads((regions / "summary.json").read_text())
+    summary = _read(scene_regions / "summary.json")
     assert summary["starts"] == 1 and set(summary["per_task"]) == {"2"}
     assert "oracle" not in summary["arms"]
     assert "progress" in summary["arms"]["point_native/forecast"]["target_checks"]
-    with gzip.open(regions / "attempts.jsonl.gz", "rt") as stream:
+    with gzip.open(scene_regions / "attempts.jsonl.gz", "rt") as stream:
         attempts = [json.loads(line) for line in stream]
     assert len(attempts) == 1 + 2 * len(manifest["arms"])
 
     reused = tmp_path / "reused"
-    subprocess.run(
-        [
-            "wr",
-            "scene-regions",
-            "--executor",
-            out,
-            "--models",
-            regions,
-            "--data-dir",
-            tmp_path,
-            "--out",
-            reused,
-            "--config",
-            "configs/pointmaze/completion-smoke.toml",
-            "--latent-updates",
-            "2",
-            "--latent-batch-size",
-            "16",
-            "--region-updates",
-            "2",
-            "--decoder-windows",
-            "8",
-            "--task",
-            "2",
-            "--eval-repeats",
-            "1",
-            "--sample-repeats",
-            "1",
-            "--recall-levels",
-            "0.75",
-            "--region-samples",
-            "4",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    _wr(
+        "scene-regions", "--executor", scene_executor / "executor", "--models",
+        scene_regions, "--data-dir", scene_executor, "--out", reused, *REGIONS,
+        "--config", SMOKE, *WORKERS,
+    )  # fmt: skip
+    assert (
+        _read(reused / "manifest.json")["weights_sha256"]
+        == (manifest["weights_sha256"])
     )
-    reused_manifest = json.loads((reused / "manifest.json").read_text())
-    assert reused_manifest["weights_sha256"] == manifest["weights_sha256"]
 
-    options = tmp_path / "options"
-    option_flags = [
-        "--data-dir",
-        tmp_path,
-        "--task",
-        "2",
-        "--eval-repeats",
-        "1",
-        "--eval-workers",
-        "2",
-        "--value-updates",
-        "2",
-        "--value-options",
-        "64",
-        "--value-heads",
-        "2",
-        "--online-rounds",
-        "1",
-        "--online-episodes",
-        "2",
-        "--online-updates",
-        "2",
-        "--samples",
-        "2",
-    ]
-    subprocess.run(
-        ["wr", "scene-options", "--regions", regions, "--out", options, *option_flags],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    summary = json.loads((options / "summary.json").read_text())
+
+@pytest.mark.slow
+def test_scene_options_cli_trains_values_online(scene_options):
+    summary = _read(scene_options / "summary.json")
     assert summary["starts"] == 1 and set(summary["per_task"]) == {"2"}
     assert {"direct", "direct_latent", "online/fast@0.001"} <= set(summary["arms"])
     assert "oracle" not in summary["arms"]
@@ -286,94 +266,71 @@ def test_scene_executor_cli_trains_and_scores_official_tasks(tmp_path):
     # Two training resets, each played by the planner and by uninterrupted goal pursuit.
     assert round_["episodes"] == 4 and "value_range" in round_
     assert round_["goal_pursuit_success"] is not None
-    manifest = json.loads((options / "manifest.json").read_text())
+    manifest = _read(scene_options / "manifest.json")
     assert manifest["training_resets"]["seeds"] == [63001, 63003]
-    assert (options / "executor-attempts.npz").exists() or round_["attempts"] == 0
+    assert (scene_options / "executor-attempts.npz").exists() or round_["attempts"] == 0
 
+
+def _same_arms(run, earlier):
+    """The arms a run evaluated, as the earlier run scored them."""
+    played = _read(run / "summary.json")["arms"]
+    scored = _read(earlier / "summary.json")["arms"]
+    assert played == {name: scored[name] for name in played}
+
+
+@pytest.mark.slow
+def test_scene_options_cli_replays_trained_values(
+    scene_executor, scene_regions, scene_options, tmp_path
+):
     again = tmp_path / "options-again"
-    subprocess.run(
-        [
-            "wr",
-            "scene-options",
-            "--regions",
-            regions,
-            "--trained",
-            options,
-            "--out",
-            again,
-            *option_flags,
-            "--no-goal-attempts",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert json.loads((again / "summary.json").read_text())["arms"] == summary["arms"]
+    _wr(
+        "scene-options", "--regions", scene_regions, "--trained", scene_options,
+        "--out", again, "--data-dir", scene_executor, *OPTIONS, "--no-goal-attempts",
+        *REUSED_ARMS,
+    )  # fmt: skip
+    _same_arms(again, scene_options)
 
-    # A posterior correction from the same offline value, then evaluated again.
+
+@pytest.mark.slow
+def test_scene_options_cli_corrects_the_offline_value_by_a_posterior(
+    scene_executor, scene_regions, scene_options, scene_posterior, tmp_path
+):
+    np = pytest.importorskip("numpy")
     from worth_reaching.models.training import load_weights
 
-    posterior = tmp_path / "options-posterior"
-    subprocess.run(
-        [
-            "wr",
-            "scene-options",
-            "--regions",
-            regions,
-            "--offline-from",
-            options,
-            "--out",
-            posterior,
-            *option_flags,
-            "--posterior",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    manifest = json.loads((posterior / "manifest.json").read_text())
-    assert manifest["offline_from"] == str(options)
+    manifest = _read(scene_posterior / "manifest.json")
+    assert manifest["offline_from"] == str(scene_options)
     assert manifest["recipe"]["online"]["posterior"] is True
     saved, earlier = (
-        load_weights(run / "option-weights.pt") for run in (posterior, options)
+        load_weights(run / "option-weights.pt")
+        for run in (scene_posterior, scene_options)
     )
     for name, value in earlier["offline"].items():
         np.testing.assert_array_equal(saved["offline"][name], value)
     assert any(name.startswith("v_posterior.") for name in saved["online"])
-    reused = tmp_path / "options-posterior-again"
-    subprocess.run(
-        [
-            "wr",
-            "scene-options",
-            "--regions",
-            regions,
-            "--trained",
-            posterior,
-            "--out",
-            reused,
-            *option_flags,
-            "--posterior",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert (
-        json.loads((reused / "summary.json").read_text())["arms"]
-        == json.loads((posterior / "summary.json").read_text())["arms"]
-    )
 
-    # The goal head with trials restored by replaying each episode's actions.
+    reused = tmp_path / "options-posterior-again"
+    _wr(
+        "scene-options", "--regions", scene_regions, "--trained", scene_posterior,
+        "--out", reused, "--data-dir", scene_executor, *OPTIONS, "--posterior",
+        *REUSED_ARMS,
+    )  # fmt: skip
+    _same_arms(reused, scene_posterior)
+
+
+@pytest.mark.slow
+def test_scene_options_cli_trains_the_goal_head_from_replayed_trials(
+    scene_executor, scene_predictive_regions, tmp_path
+):
+    from worth_reaching.models.training import load_weights
+
     goal_head = tmp_path / "options-goal-head"
-    subprocess.run(
-        ["wr", "scene-options", "--regions", regions, "--out", goal_head]
-        + option_flags
-        + ["--posterior", "--goal-head", "--trial-share", "1"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    (round_,) = json.loads((goal_head / "summary.json").read_text())["rounds"]
+    _wr(
+        "scene-options", "--regions", scene_predictive_regions, "--out", goal_head,
+        "--data-dir", scene_executor, *OPTIONS, "--posterior", "--goal-head",
+        "--trial-share", 1,
+    )  # fmt: skip
+    (round_,) = _read(goal_head / "summary.json")["rounds"]
     assert round_["goal_trials"] > 0 and round_["trial_environment_steps"] > 0
     saved = load_weights(goal_head / "option-weights.pt")
     assert any(name.startswith("g.") for name in saved["online"])
