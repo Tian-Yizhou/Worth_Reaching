@@ -194,6 +194,34 @@ def _scene_route_executor(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
+def _key_chain(args: argparse.Namespace) -> dict[str, object]:
+    from worth_reaching.evaluation.key_chain import run
+    from worth_reaching.models.key_chain import ChainConfig
+
+    adapter = _task(args)
+    return run(
+        args.trained,
+        args.route,
+        args.out,
+        adapter,
+        split=args.eval_split,
+        tasks=tuple(dict.fromkeys(args.task)) if args.task else adapter.tasks,
+        repeats=args.eval_repeats,
+        workers=args.eval_workers,
+        config=ChainConfig(
+            reach_updates=args.reach_updates,
+            completion_updates=args.completion_updates,
+            value_updates=args.value_updates,
+            improve_updates=args.improve_updates,
+            samples=args.chain_samples,
+        ),
+        executor_updates=args.executor_updates,
+        samples=args.samples,
+        models_from=args.models_from,
+        executor_from=args.executor_from,
+    )
+
+
 def _scene_evaluate(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.evaluation.ogbench_manipulation import evaluate_frozen_scene
 
@@ -458,9 +486,55 @@ def main() -> None:
         help="Ablation: demonstrations not weighted by contribution",
     )
     route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
+    key_chain = commands.add_parser(
+        "key-chain",
+        help="Train and evaluate the planner over goal-conditioned chains of key changes",
+    )
+    key_chain.add_argument(
+        "--trained",
+        type=Path,
+        required=True,
+        help="A scene-options run with an abstract world model and a realizer",
+    )
+    key_chain.add_argument(
+        "--route",
+        type=Path,
+        required=True,
+        help="Its scene-route-executor directory (the Same network and key changes)",
+    )
+    key_chain.add_argument("--out", type=Path, required=True)
+    key_chain.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    key_chain.add_argument("--task", type=int, action="append")
+    key_chain.add_argument("--eval-split", choices=("dev", "test"), default="dev")
+    key_chain.add_argument("--eval-repeats", type=int, default=20)
+    key_chain.add_argument("--eval-workers", type=int, default=16)
+    key_chain.add_argument("--reach-updates", type=int, default=30_000)
+    key_chain.add_argument("--completion-updates", type=int, default=60_000)
+    key_chain.add_argument("--value-updates", type=int, default=60_000)
+    key_chain.add_argument(
+        "--improve-updates",
+        type=int,
+        default=10_000,
+        help="Fine-tuning the completion toward the fills the value rates highest",
+    )
+    key_chain.add_argument(
+        "--chain-samples",
+        type=int,
+        default=2_000_000,
+        help="Training samples per model",
+    )
+    key_chain.add_argument("--executor-updates", type=int, default=100_000)
+    key_chain.add_argument(
+        "--samples", type=int, default=32, help="Chains sampled per decision"
+    )
+    key_chain.add_argument("--models-from", type=Path)
+    key_chain.add_argument("--executor-from", type=Path)
+    key_chain.set_defaults(run=_key_chain, extra="ogbench")
     from worth_reaching.adapters import ADAPTERS
 
-    for command in (executor, scene_regions, scene_options, route_executor):
+    for command in (executor, scene_regions, scene_options, route_executor, key_chain):
         command.add_argument(
             "--env",
             choices=sorted(ADAPTERS),
