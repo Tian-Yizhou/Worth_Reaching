@@ -36,6 +36,16 @@ class TransformerConfig:
     latent prediction; the EMA target always sees every token."""
     predictor_depth: int = 3
     flow_depth: int = 3
+    reach_slots: int = 0
+    """The first slots form the reach part: they pool the trunk's tokens, detached,
+    through their own slot attention, and only the outcome term trains them (its
+    latent distance reads them alone); latent prediction and the variance-covariance
+    term read the other slots, the free part. 0: one shared pooling, every term on
+    the whole latent."""
+    entity_pool: bool = False
+    """With a reach part: the free slots pool the embedded tokens before any
+    cross-token attention, so each object's content does not depend on the others;
+    the trunk then serves the reach part alone, on the embeddings detached."""
 
     def __post_init__(self) -> None:
         if (
@@ -43,8 +53,13 @@ class TransformerConfig:
             or self.width % self.heads
             or not 0 <= self.token_mask < 1
             or min(self.predictor_depth, self.flow_depth) < 1
+            or not 0 <= self.reach_slots < self.slots
+            or (self.entity_pool and not self.reach_slots)
         ):
-            raise ValueError("Invalid Transformer dimensions or token mask")
+            raise ValueError(
+                "Invalid Transformer dimensions, token mask or reach part (fewer "
+                "reach slots than slots; the entity pooling needs a reach part)"
+            )
 
 
 def blocks(width: int, heads: int, depth: int) -> nn.TransformerEncoder:
@@ -128,8 +143,16 @@ class TokenEncoder(nn.Module):
         self.tokenizer = make_tokenizer(tokenizer)
         self.embed = TokenEmbedding(self.tokenizer.layout, config.width)
         self.blocks = blocks(config.width, config.heads, config.depth)
-        self.pool = SlotAttention(config.slots, config.width, config.heads)
+        self.reach_slots, self.entity_pool = config.reach_slots, config.entity_pool
+        self.pool = SlotAttention(
+            config.slots - config.reach_slots, config.width, config.heads
+        )
         self.norm = nn.LayerNorm(config.width)
+        if self.reach_slots:
+            self.reach_pool = SlotAttention(
+                config.reach_slots, config.width, config.heads
+            )
+            self.reach_norm = nn.LayerNorm(config.width)
         # Each slot has its own output projection.
         self.out = nn.Parameter(
             torch.randn(config.slots, config.width, latent_size // config.slots)
@@ -147,10 +170,24 @@ class TokenEncoder(nn.Module):
             first = mask.float().argmax(-1, keepdim=True)
             kept.scatter_(-1, first, True)
             mask = mask & kept
-        tokens = self.blocks(self.embed(features, kinds), src_key_padding_mask=~mask)
-        slots = torch.einsum(
-            "bkw,kws->bks", self.norm(self.pool(tokens, ~mask)), self.out
-        )
+        embedded = self.embed(features, kinds)
+        if not self.reach_slots:
+            tokens = self.blocks(embedded, src_key_padding_mask=~mask)
+            pooled = self.norm(self.pool(tokens, ~mask))
+        else:
+            if self.entity_pool:
+                # The trunk, on detached embeddings, is trained through the reach
+                # part only.
+                free = self.norm(self.pool(embedded, ~mask))
+                tokens = self.blocks(embedded.detach(), src_key_padding_mask=~mask)
+            else:
+                # The trunk is trained through the free part only.
+                tokens = self.blocks(embedded, src_key_padding_mask=~mask)
+                free = self.norm(self.pool(tokens, ~mask))
+                tokens = tokens.detach()
+            reach = self.reach_norm(self.reach_pool(tokens, ~mask))
+            pooled = torch.cat((reach, free), 1)
+        slots = torch.einsum("bkw,kws->bks", pooled, self.out)
         return slots.reshape(*lead, -1)
 
 

@@ -6,9 +6,11 @@ opening and contact; 19 features), the cube's position, quaternion and yaw cosin
 sine (9), per button its one-hot state, position and velocity (4), and the drawer and
 window positions and velocities (2 each): 40 features, six tokens. Tokenizing slices
 that public vector, so existing archives need no re-collection. Cube Double has the
-same proprioception and one cube block per cube: 37 features, three tokens.
+same proprioception and one cube block per cube: 37 features, three tokens;
+`cube-double-indexed` adds each cube's one-hot index to its token.
 """
 
+import torch
 from torch import Tensor
 
 from worth_reaching.data.tokens import Tokenizer, TokenLayout, TokenType, pack
@@ -67,5 +69,32 @@ class CubeDoubleTokenizer(Tokenizer):
             [
                 ("proprio", observations[..., None, :PROPRIO], None),
                 ("cube", observations[..., PROPRIO:].reshape(*lead, 2, CUBE), None),
+            ],
+        )
+
+
+class CubeDoubleIndexedTokenizer(Tokenizer):
+    """Cube Double with each cube token also carrying its cube's one-hot index (the
+    observation's own order). The success test asks for each cube at its own place;
+    the two cube tokens share one type, so without the index an encoder starts nearly
+    symmetric in the two cubes (only the small learned position embedding differs)."""
+
+    cubes = 2
+    observation_size = PROPRIO + CUBE * cubes
+    layout = TokenLayout(
+        (TokenType("proprio", PROPRIO), TokenType("cube", CUBE + cubes)),
+        max_tokens=1 + cubes,
+    )
+
+    def forward(self, observations: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        self.check(observations)
+        lead = observations.shape[:-1]
+        cubes = observations[..., PROPRIO:].reshape(*lead, self.cubes, CUBE)
+        index = torch.eye(self.cubes, dtype=cubes.dtype, device=cubes.device)
+        return pack(
+            self.layout,
+            [
+                ("proprio", observations[..., None, :PROPRIO], None),
+                ("cube", torch.cat((cubes, index.expand(*lead, -1, -1)), -1), None),
             ],
         )

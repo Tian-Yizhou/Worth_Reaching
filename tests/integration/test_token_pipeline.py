@@ -193,6 +193,11 @@ def test_the_scene_stages_run_cube_double_through_its_adapter(tmp_path):
         "scene-options", "--regions", tmp_path / "r", "--out", tmp_path / "o",
         "--abstract", "--abstract-outcome-pairs", 64, "--online-rounds", 0, *VALUES,
         *cube, *COMMON, "--arms", "direct", "offline/fast_floor@0.001",
+        # An abstract encoder of its own structure: a reach part, entity pooling, a
+        # shorter prediction horizon and the indexed cube tokens.
+        "--abstract-slots", 2, "--abstract-reach-slots", 1, "--abstract-entity-pool",
+        "--abstract-encoder-horizon", 12, "--abstract-tokenizer",
+        "cube-double-indexed",
     )  # fmt: skip
     for run in ("e", "r", "o"):
         assert (
@@ -204,6 +209,11 @@ def test_the_scene_stages_run_cube_double_through_its_adapter(tmp_path):
     assert manifest["evaluation"]["seeds"] == [43001]
     summary = _read(tmp_path / "o" / "summary.json")
     assert set(summary["arms"]) == {"direct", "offline/fast_floor@0.001"}
+    abstract = manifest["abstraction"]["abstract"]
+    assert abstract["encoder_horizon"] == 12
+    assert abstract["tokenizer"] == "cube-double-indexed"
+    assert abstract["transformer"]["reach_slots"] == 1
+    assert abstract["transformer"]["entity_pool"]
 
 
 # Two modules: an abstract world model plans with values on abstract latents, and a
