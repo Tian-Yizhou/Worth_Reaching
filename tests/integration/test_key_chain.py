@@ -113,6 +113,21 @@ def test_chains_keep_the_key_points_that_raise_the_reach_probability():
     assert (v["label"] == ((o["end"] >= 0) & (o["took"] <= v["budget"]))).all()
 
 
+def test_value_budgets_carry_no_hint_of_the_label():
+    from worth_reaching.models.key_chain import value_rows
+
+    # Half the samples reach the goal late in the limit, half never do: the budget
+    # must be drawn the same way for both, so budget = limit is no sign of success.
+    n, limit = 20_000, 100
+    samples = {"end": np.where(np.arange(n) % 2 == 0, 5, -1), "took": np.full(n, 90)}
+    v = value_rows(samples, 0, limit)
+    hit = samples["end"] >= 0
+    assert v["budget"].min() >= 1 and v["budget"].max() <= limit
+    assert abs(v["budget"][hit].mean() - v["budget"][~hit].mean()) < 2
+    top = v["budget"] >= limit - 4
+    assert abs(hit[top].mean() - 0.5) < 0.1
+
+
 def test_chains_join_demonstrations_at_alike_key_points():
     from worth_reaching.models.key_chain import Chains
 

@@ -52,7 +52,7 @@ the share of training samples with given slots (half, each slot given with
 probability 0.3); reach goals: half a later key point of the same demonstration, half
 any key point; chain goals: 0.5 a later key point of the same demonstration within the
 limit, 0.25 a match of one in another demonstration, 0.25 any key point; budgets
-spread around the time taken (x exp(U(-1, 1))); half the value samples joined, after
+uniform up to the limit; half the value samples joined, after
 the first tenth of the value updates; validation every 2000 updates; fine-tuning the
 completion: `improve_candidates` = 16 fills, each slot before the goal masked with
 probability 0.5, half of each batch still imitation.
@@ -340,14 +340,14 @@ def completion_rows(samples: dict) -> dict:
 
 
 def value_rows(samples: dict, seed: int, limit: int) -> dict:
-    """Value samples: a budget for each chain sample (spread around the time taken
-    when the goal is reached, uniform otherwise) and whether the goal is reached
-    within it."""
+    """Value samples: a budget for each chain sample, uniform up to the limit whether
+    or not the goal is reached, and whether the goal is reached within it. The budget
+    is drawn the same way for every sample, so it carries no hint of the label (a
+    budget spread around the time taken and clipped at the limit made budget = limit
+    almost always a success, and the planner's first decision asks at the limit)."""
     rng = np.random.default_rng([seed, 34])
     hit = samples["end"] >= 0
-    took = np.maximum(samples["took"], 1)
-    spread = np.clip(np.round(took * np.exp(rng.uniform(-1, 1, len(took)))), 1, limit)
-    budget = np.where(hit, spread, rng.integers(1, limit + 1, len(took))).astype(int)
+    budget = rng.integers(1, limit + 1, len(hit)).astype(int)
     out = dict(samples)
     out["budget"] = budget
     out["label"] = hit & (samples["took"] <= budget)
