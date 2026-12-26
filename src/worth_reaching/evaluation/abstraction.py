@@ -28,6 +28,8 @@ import numpy as np
 
 from worth_reaching.data.trajectory_windows import ContinuousTrajectories, MaskedBatch
 from worth_reaching.models.continuous_completion import (
+    CompletionConfig,
+    FrozenEncoder,
     LearnedCompletion,
     PredictorStopping,
     Reached,
@@ -256,6 +258,15 @@ def earlier_abstraction(source: Path | None, wanted: bool) -> dict | None:
             f"Use --abstract exactly when {source} has an abstract world model"
         )
     return entry
+
+
+def load_abstract_encoder(entry: dict) -> FrozenEncoder:
+    """Read the frozen observation codec without constructing the reference planner."""
+    config = _config(CompletionConfig, entry["abstract"])
+    values = load_weights(Path(entry["run"]) / entry["weights"])
+    encoder = FrozenEncoder.from_weights(config, values["abstract"])
+    encoder.codec.requires_grad_(False)
+    return encoder
 
 
 def load_abstraction(

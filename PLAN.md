@@ -12,7 +12,7 @@ Reuse the predictive encoder and learned change detector. Record ordered candida
 
 ## 2. Discover useful changes by completing a plan
 
-Train on unsegmented play. Condition a bidirectional predictor on past observations and actions, current latent state, visible future instructions, final goal and remaining budget. Predict both the gap length and missing representations. Sample alternatives and teach the proposal to favor fills that score well as part of the complete route. Include a zero-length gap. A valuable detour can be longer than a distracting route.
+Train on unsegmented play. Condition a predictor with access to both sides of the gap on past observations and actions, current latent state, visible future instructions, final goal and remaining budget. Allow different gap lengths and predict missing representations. Sample alternatives and teach the proposal to favor fills that score well as part of the complete route. Include a zero-length gap. A valuable detour can be longer than a distracting route.
 
 **First implementation.** The [model](src/worth_reaching/models/trajectory_jepa.py) uses frozen encoder targets, a length head, masked regression, a conditional flow and an independent whole-route critic. The guidance step compares alternative subsequences of the observed gap. These edits provide a restricted set of on-data targets. The flow can propose new latents at deployment.
 
@@ -20,7 +20,7 @@ Train on unsegmented play. Condition a bidirectional predictor on past observati
 
 ## 3. Plan over variable-length routes
 
-First score a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.
+First [check ranking and candidate coverage](docs/architecture.md#what-the-architecture-requires) on a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.
 
 **Decision.** Require a paired gain in terminal success and inspect per-task regressions on both development environments before advancing the generality claim. If scores improve only on demonstration structure, diagnose proposal coverage, scoring and execution separately.
 

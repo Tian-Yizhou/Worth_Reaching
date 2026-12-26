@@ -293,7 +293,7 @@ Average eligible starts within each task, then average eligible tasks equally. T
 
 ## Train and evaluate trajectory JEPA
 
-Use a source directory containing the matching [abstract world model](#plan-with-two-modules) in `offline/` and [route executor](#follow-the-chosen-subgoals-whole-route) in `route/`. Keep the referenced region, abstract model and tracker files in place. The raw train and validation archives are required for training. A saved model can be replayed with its frozen sources and no archive reload.
+Use a source directory containing the matching [abstract world model](#plan-with-two-modules) in `offline/` and [route executor](#follow-the-chosen-subgoals-whole-route) in `route/`. Keep the referenced abstract weights, Same detector, rest statistics, route executor and tracker. This command no longer needs the regions run or a GCIVL checkpoint. Legacy world-model bundles are still read and hashed in full. The raw train and validation archives are required for training. A saved model can be replayed with its frozen sources and no archive reload.
 
 ```bash
 uv run --no-sync wr trajectory-jepa --env scene \
@@ -303,6 +303,8 @@ uv run --no-sync wr trajectory-jepa --env scene \
 ```
 
 Use `--env cube-double` with the matching source and a fresh output directory. The example trains only the new modules on the first 32 play episodes. The frozen encoder, change detector and executor already used the larger archive and terminal supervision. Masks and losses are described in the [architecture](architecture.md#trajectory-completion). Development episodes never supply training labels.
+
+New training manifests record `initialization_seed`. The planner now takes that seed immediately before construction so loading frozen modules cannot shift its random initialization. The same seed on revisions without this field can yield different initial weights. Use saved checkpoints to replay older runs and train both arms on the same revision for new comparisons.
 
 - `--imitation-only` leaves the whole-route scorer in place and disables its guidance of the proposal during training. Match the model seed, windows, budget, draws, source checkpoints and resets in this comparison. Keep the two outputs separate.
 - `--draws 2` uses one candidate at every length and an additional draw per nonempty length of capacity, allocated by the length model. Each decision can propose a second pool with the previous suffix fixed.

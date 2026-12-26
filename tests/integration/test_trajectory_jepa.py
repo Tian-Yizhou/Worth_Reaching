@@ -1,8 +1,11 @@
 """Goal-conditioned completion through the public route and training interfaces."""
 
 import json
+import os
 import sys
-from types import SimpleNamespace
+from dataclasses import asdict
+from hashlib import sha256
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -115,55 +118,117 @@ def test_guidance_leaves_critic_identical_and_round_trips(tmp_path):
     )
 
 
-def test_public_training_command(tmp_path, monkeypatch):
-    from worth_reaching import adapters
-    from worth_reaching.evaluation import trajectory_jepa as runner
+@pytest.mark.slow
+@pytest.mark.parametrize("env", ["scene", "cube-double"])
+def test_train_and_replay_without_reference_planner(tmp_path, monkeypatch, env):
+    """A tiny codec-only source, real adapter and paired development reset."""
+    pytest.importorskip("ogbench")
+    from worth_reaching.adapters import adapter
+    from worth_reaching.data.artifacts import write_json
+    from worth_reaching.evaluation.abstraction import world_models_sha
+    from worth_reaching.models.continuous_completion import CompletionConfig, make_codec
+    from worth_reaching.models.realization import (
+        RealizationConfig,
+        Tracker,
+        TrackerConfig,
+        tracker_weights,
+    )
+    from worth_reaching.models.route_executor import RouteExecutor, RouteVelocity
+    from worth_reaching.models.same import Same, same_net
+    from worth_reaching.models.training import save_weights, weights
 
-    play = _play()
-    data = SimpleNamespace(
-        actions=play.actions, observations=play.z, ends=play.ends, fingerprint="data"
+    task = adapter(env, data_dir=tmp_path)
+    size, rows = task.observation_size, task.action_limit + 20
+    torch.manual_seed(4)
+    rng = np.random.default_rng(4)
+    offline, route = tmp_path / "offline", tmp_path / "route"
+    offline.mkdir()
+    route.mkdir()
+    for suffix in ("", "-val"):
+        # Revisit each state so a hindsight goal can be reached before the budget.
+        states = rng.normal(size=(10, size)).astype(np.float32)
+        np.savez(
+            tmp_path / f"{task.name}{suffix}.npz",
+            observations=states[np.arange(rows) % len(states)],
+            actions=np.zeros((rows, task.action_size), np.float32),
+            terminals=np.arange(rows) == rows - 1,
+        )
+    mean, scale = np.zeros(size, np.float32), np.ones(size, np.float32)
+    config = CompletionConfig(width=16, latent_size=8, representation="predictive")
+    entry = dict(run=str(offline), weights="world-models.pt", abstract=asdict(config))
+    codec = make_codec(config, size)
+    save_weights(
+        offline / entry["weights"],
+        dict(abstract=dict(mean=mean, scale=scale, codec=weights(codec))),
     )
-    task = SimpleNamespace(
-        environment="fixture",
-        action_limit=5,
-        action_size=1,
-        success=_success,
-        demonstrations=lambda split: data,
-        first_seed=lambda split: {"train": 20, "dev": 0}[split],
+    digest = world_models_sha(entry)
+    write_json(
+        offline / "manifest.json",
+        dict(
+            environment=task.environment,
+            abstraction=entry,
+            train_sha256=sha256(
+                (tmp_path / f"{task.name}.npz").read_bytes()
+            ).hexdigest(),
+            realizer=dict(run=str(offline), world_models_sha256=digest),
+        ),
     )
-    encoder = SimpleNamespace(encode_observations=lambda x: x)
-    same = SimpleNamespace(settled=lambda x: list(range(len(x))))
-    monkeypatch.setattr(adapters, "adapter", lambda name, **kwargs: task)
-    monkeypatch.setattr(
-        runner,
-        "_assets",
-        lambda *args: ({"train_sha256": "data"}, "hash", encoder, same),
+    write_json(
+        route / "manifest.json",
+        dict(task=task.name, world_models_sha256=digest),
     )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
+    # Keep the CLI smoke on a single decision. The fast checks above train
+    # on nonempty spans and exercise completion with a fixed suffix.
+    net = same_net(8)
+    torch.nn.init.zeros_(net[-1].weight)
+    torch.nn.init.constant_(net[-1].bias, -1)
+    Same(net).save(route / "same.pt")
+    np.savez(route / "key-changes.npz", rest=[[0, 4], [0.5, 0.5], [0.5, 0.5]])
+    cfg = RealizationConfig(width=16, heads=2, depth=1)
+    executor = RouteExecutor(
+        RouteVelocity(size, 8, cfg), (mean, scale, scale), task.action_limit
+    )
+    executor.save(route / "route-executor.pt", cfg, {})
+    tracker = Tracker(size, task.action_size, TrackerConfig(width=16, layers=1))
+    save_weights(offline / "tracker.pt", tracker_weights(tracker))
+
+    def run(out, *args):
+        argv = [
             "wr",
             "trajectory-jepa",
+            "--env",
+            env,
             "--source",
-            "fixture",
-            "--out",
             str(tmp_path),
-            "--episodes",
-            "2",
-            "--windows",
-            "128",
-            "--updates",
-            "2",
-            "--batch-size",
-            "8",
-        ],
-    )
-    cli.main()
-    assert (tmp_path / "trajectory.pt").exists()
-    assert (
-        json.loads((tmp_path / "summary.json").read_text())[
-            "training_environment_steps"
+            "--data-dir",
+            str(tmp_path),
+            "--out",
+            str(out),
+            *args,
         ]
-        == 0
+        monkeypatch.setattr(sys, "argv", argv)
+        with patch.dict(os.environ):
+            cli.main()
+        return json.loads((out / "summary.json").read_text())
+
+    model, replay = tmp_path / "model", tmp_path / "replay"
+    train = run(
+        model,
+        "--episodes",
+        "1",
+        "--windows",
+        "64",
+        "--updates",
+        "2",
+        "--batch-size",
+        "8",
+    )
+    assert train["training_environment_steps"] == 0
+    assert np.isfinite(train["offline"]["final"]["brier"])
+    run(replay, "--reuse", str(model), "--task", "1", "--eval-repeats", "1")
+    record = json.loads((replay / "task-1-43001.json").read_text())
+    assert len(record["direct"]["decisions"]) == 1
+    assert set(record["planned"]["decisions"][0]["lengths"]) == set(range(SLOTS + 1))
+    assert all(
+        1 <= record[arm]["steps"] <= task.action_limit for arm in ("direct", "planned")
     )

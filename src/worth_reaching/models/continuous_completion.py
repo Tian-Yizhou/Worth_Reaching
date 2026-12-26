@@ -366,6 +366,42 @@ def _flow_condition(features: Tensor, forecast: Tensor) -> Tensor:
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenEncoder:
+    """Observation-only view of a completion checkpoint."""
+
+    config: CompletionConfig
+    codec: ObservationCodec
+    mean: np.ndarray
+    scale: np.ndarray
+
+    @classmethod
+    def from_weights(cls, config: CompletionConfig, values: dict) -> "FrozenEncoder":
+        mean, scale = values["mean"], values["scale"]
+        if (
+            mean.ndim != 1
+            or scale.shape != mean.shape
+            or not np.isfinite(mean).all()
+            or not (np.isfinite(scale) & (scale > 0)).all()
+        ):
+            raise ValueError("Invalid completion normalization")
+        codec = make_codec(config, mean.size)
+        restore_weights(codec, values["codec"])
+        return cls(config, codec, mean, scale)
+
+    @torch.no_grad()
+    def encode_observations(
+        self, observations: np.ndarray, chunk: int = 2048
+    ) -> np.ndarray:
+        """Frozen encodings of raw observations, row by row."""
+        normalized = tensor((observations - self.mean) / self.scale)
+        return (
+            _chunked(self.codec, self.codec.encode, (normalized,), chunk)
+            .numpy()
+            .astype(np.float32)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class LearnedCompletion:
     config: CompletionConfig
     codec: ObservationCodec
@@ -388,18 +424,13 @@ class LearnedCompletion:
     def from_weights(
         cls, config: CompletionConfig, values: dict
     ) -> "LearnedCompletion":
-        mean, scale = values["mean"], values["scale"]
+        encoder = FrozenEncoder.from_weights(config, values)
+        codec, mean, scale = encoder.codec, encoder.mean, encoder.scale
         flow_scale = tensor(values["flow_scale"])
-        if (
-            mean.ndim != 1
-            or scale.shape != mean.shape
-            or not np.isfinite(mean).all()
-            or not (np.isfinite(scale) & (scale > 0)).all()
-            or flow_scale.shape != (config.latent_size,)
-            or not bool((torch.isfinite(flow_scale) & (flow_scale > 0)).all())
+        if flow_scale.shape != (config.latent_size,) or not bool(
+            (torch.isfinite(flow_scale) & (flow_scale > 0)).all()
         ):
-            raise ValueError("Invalid completion normalization or latent scale")
-        codec = make_codec(config, mean.size)
+            raise ValueError("Invalid completion latent scale")
         size = config.queries * config.latent_size
         if config.backbone == "mlp":
             predictor = LatentTrajectory(
@@ -422,7 +453,6 @@ class LearnedCompletion:
             features = values["flow"]["context.0.weight"].shape[1]
             generator = make_flow(size, features + size, config)
             restore_weights(generator, values["flow"])
-        restore_weights(codec, values["codec"])
         restore_weights(predictor, values["predictor"])
         goal_codec = reach = None
         if "goal_codec" in values:
@@ -524,17 +554,12 @@ class LearnedCompletion:
         )
         return np.maximum(np.rint(np.exp(log.numpy())), 1).astype(np.int64)
 
-    @torch.no_grad()
     def encode_observations(
         self, observations: np.ndarray, chunk: int = 2048
     ) -> np.ndarray:
-        """Frozen encodings of raw observations, row by row."""
-        normalized = tensor((observations - self.mean) / self.scale)
-        return (
-            _chunked(self.codec, self.codec.encode, (normalized,), chunk)
-            .numpy()
-            .astype(np.float32)
-        )
+        return FrozenEncoder(
+            self.config, self.codec, self.mean, self.scale
+        ).encode_observations(observations, chunk)
 
     @torch.no_grad()
     def decode(self, latent: Tensor) -> np.ndarray:

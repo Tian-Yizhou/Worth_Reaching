@@ -10,9 +10,11 @@ import torch
 from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.data.play import Play
-from worth_reaching.evaluation.abstraction import load_abstraction, world_models_sha
+from worth_reaching.evaluation.abstraction import (
+    load_abstract_encoder,
+    world_models_sha,
+)
 from worth_reaching.evaluation.realization import TRACKER
-from worth_reaching.evaluation.scene_options import load_regions
 from worth_reaching.models.realization import tracker_from_weights
 from worth_reaching.models.route_executor import RouteExecutor
 from worth_reaching.models.same import Same
@@ -32,8 +34,7 @@ def _assets(source, adapter):
         or sha != base["realizer"]["world_models_sha256"]
     ):
         raise ValueError("different abstract encoders")
-    full, _, _ = load_regions(Path(base["regions_run"]))
-    encoder, _ = load_abstraction(base["abstraction"], full)
+    encoder = load_abstract_encoder(base["abstraction"])
     same = Same.load(source / "route/same.pt", encoder.config.latent_size)
     with np.load(source / "route/key-changes.npz") as changes:
         same.rest = tuple(changes["rest"])
@@ -137,7 +138,6 @@ def run(
         raise ValueError("use a fresh output directory")
     out.mkdir(exist_ok=True, parents=True)
     torch.set_num_threads(2)
-    torch.manual_seed(seed)
     base, sha, encoder, same = _assets(source, adapter)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     entry = dict(
@@ -166,10 +166,14 @@ def run(
         val = adapter.demonstrations("val")
         if train.fingerprint != base["train_sha256"]:
             raise ValueError("training archive differs from encoder source")
-        entry.update(train=train.fingerprint, val=val.fingerprint)
+        entry.update(
+            train=train.fingerprint, val=val.fingerprint, initialization_seed=seed
+        )
         write_json(out / "manifest.json", entry)
         play = Play.encode(train, encoder, same, episodes)
         held = Play.encode(val, encoder, same, min(len(val.ends), episodes))
+        # Loading frozen assets must not change planner initialization.
+        torch.manual_seed(seed)
         model = TrajectoryJEPA(play.z.mean(0), play.z.std(0), adapter.action_size).to(
             device
         )
