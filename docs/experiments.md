@@ -1,4 +1,6 @@
-# Running experiments
+# Running reference experiments
+
+These commands reproduce the existing baselines. The [paired deletion experiment](../PLAN.md) is planned. Use a fresh output directory for each run and keep previous evaluation splits frozen.
 
 Use Python 3.12 or newer and run from the repository root. Install the project with the `ogbench` extra and a training extra. The code covers OGBench Scene and Cube Double; other tasks were removed on 2026-12-24 and remain in Git history. [Project setup](../README.md#setup)
 
@@ -11,10 +13,10 @@ Each row lists the experiment extra to pass to `uv sync --locked`. For model tra
 | [OGBench Scene](#run-state-based-ogbench-scene) | `ogbench` | Download the Scene play archive, qualify the GCIVL executor with `scene-executor`, then train `scene-regions`. |
 | [Latent options in Scene](#plan-with-latent-options-in-scene) | `ogbench` | Reuse a `scene-regions` run's world model and latent executor, then fit the option value and compare the planner with direct execution. |
 | [Two modules and routes](#plan-with-two-modules) | `ogbench` | The abstract world model, the realizer and the route executor (`scene-options --abstract --realize`, `scene-route-executor`). |
-| [Chains of key changes](#plan-over-chains-of-key-changes) | `ogbench` | The current planner line: `key-chain` on a route-executor run. |
+| [Chains of key changes](#plan-over-chains-of-key-changes) | `ogbench` | The reachability baseline uses `key-chain` on a route-executor run. |
 | [Other manipulation tasks](#run-the-method-on-other-manipulation-tasks) | `ogbench` | Download the task's play archive and run the Scene stages with `--env`, e.g. `cube-double`. |
 
-Runs save model weights as PyTorch tensors in `weights.pt`.
+Checkpoint names depend on the stage. Keep each run directory with its manifest.
 
 ## Check a development installation
 
@@ -134,10 +136,10 @@ The observation arms hand decoded states or region realizations to the frozen ex
 `configs/scene/transformer.toml` selects the token encoder, causal predictor and DiT flow ([model architecture](model_architecture.md#modules)). Pool latent goals and value inputs by their slots:
 
 ```bash
-uv run wr scene-regions --executor results/scene-executor-dev.v8X3cF/seed-7 \
+uv run --no-sync wr scene-regions --executor results/scene-executor-dev.v8X3cF/seed-7 \
   --config configs/scene/transformer.toml --latent-normalize-goals \
   --latent-success task --latent-goal-slots 4 --task 4 --task 5 --out results/scene-regions-tf
-uv run wr scene-options --regions results/scene-regions-tf --posterior --value-slots 4 \
+uv run --no-sync wr scene-options --regions results/scene-regions-tf --posterior --value-slots 4 \
   --out results/scene-options-tf
 ```
 
@@ -153,7 +155,7 @@ The default tasks are 2 to 5 with 20 development resets each. There is no oracle
 
 ### Plan with two modules
 
-`--abstract`, in `scene-options` and `token-options`, keeps the full world model and the latent-goal executor (of `--regions`, or of `--world-model` with `--reuse-executor`) and adds two models ([architecture](model_architecture.md#two-modules)): an abstract world model whose encoder is also trained for invariance between states the success test cannot tell apart (`--invariance-weight`, default 10; `--abstract-outcome-pairs`, default 2,000,000), and a path model that generates full-latent paths to a goal given in the abstract latent. Values, candidates and the goal are then abstract latents, and the executor follows the path to each chosen subgoal; the goal is still pursued by its full encoding, so `direct_latent` replays the one-module run. Both models are saved in `world-models.pt` and recorded under `abstraction` in the manifest; `--trained`, `--offline-from` and `--online-from` reuse them and need `--abstract` exactly when the reused run has them.
+`--abstract`, in `scene-options`, keeps the full world model and the latent-goal executor (of `--regions`, or of `--world-model` with `--reuse-executor`) and adds two models ([architecture](model_architecture.md#two-modules)): an abstract world model whose encoder is also trained for invariance between states the success test cannot tell apart (`--invariance-weight`, default 10; `--abstract-outcome-pairs`, default 2,000,000), and a path model that generates full-latent paths to a goal given in the abstract latent. Values, candidates and the goal are then abstract latents, and the executor follows the path to each chosen subgoal; the goal is still pursued by its full encoding, so `direct_latent` replays the one-module run. Both models are saved in `world-models.pt` and recorded under `abstraction` in the manifest; `--trained`, `--offline-from` and `--online-from` reuse them and need `--abstract` exactly when the reused run has them.
 
 ```bash
 uv run --no-sync wr scene-options --regions results/token-dev.9MdCKL/models/scene-7 --abstract \
@@ -230,15 +232,15 @@ uv run --no-sync wr scene-options --regions $run/regions $method --trained $run/
 
 ### Plan over chains of key changes
 
-The current planner line (`models/key_chain.py`, `planning/key_chain.py`; plan in `local-file/research_idea/key-chain-plan.md`). It reuses a `scene-options` run with the abstract world model and its `scene-route-executor` directory. It learns the reach probability `P(s, g)` from whole demonstrations, keeps as key points of a demonstration toward a goal only the settled states that raise `P` above every earlier point, trains a masked completion over these chains and a value of the whole chain, fine-tunes the completion toward the fills the value rates highest, and plans with the completion's chains only.
+The reachability baseline (`models/key_chain.py`, `planning/key_chain.py`; plan in `local-file/research_idea/key-chain-plan.md`). It reuses a `scene-options` run with the abstract world model and its `scene-route-executor` directory. It learns the reach probability `P(s, g)` from whole demonstrations, keeps as key points of a demonstration toward a goal only the settled states that raise `P` above every earlier point, trains a masked completion over these chains and a value of the whole chain, fine-tunes the completion toward the fills the value rates highest, and plans with the completion's chains only.
 
 ```bash
 uv run --no-sync wr key-chain --env scene --trained results/reach-abstract/scene-7/offline \
   --route results/reach-abstract/scene-7/route --executor-from results/key-chain/scene-7 \
-  --eval-repeats 60 --eval-workers 16 --out results/key-chain-v3/scene-7
+  --eval-repeats 60 --eval-workers 16 --out "$(mktemp -d results/key-chain-scene-7.XXXXXX)"
 ```
 
-`local-file/scripts/run_key_chain_v3.sh` runs Scene and Cube Double seeds 7 and 19 and then the chain checks. `--models-from` reuses trained chain models and `--executor-from` a trained chain-segment route executor.
+`local-file/scripts/run_key_chain_v3.sh` describes the historical v3 runs. The later uniform-budget fix changes value training. Use a separate output path and record the revision when comparing versions. `--models-from` reuses trained chain models and `--executor-from` a trained chain-segment route executor.
 
 ### Run the method on other manipulation tasks
 

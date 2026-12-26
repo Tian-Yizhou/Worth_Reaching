@@ -1,4 +1,7 @@
-"""What does a stretch of a demonstration contribute to reaching a later state?
+"""GCIVL progress weights for training the reference route executor.
+
+These weights estimate progress per action in a demonstration. Measuring the
+effect of deleting a subgoal requires paired terminal outcomes.
 
 The contribution from row `now` toward row `end` is the fall of the actions needed to
 make `end` true, per action, up to the next key change (`models/same.py`) or `end`.
@@ -30,7 +33,7 @@ def next_changes(same: Same, latents: np.ndarray, ends: np.ndarray) -> np.ndarra
     return out
 
 
-class Contribution:
+class ProgressWeight:
     """`contribution(now, end)` for rows of `observations`."""
 
     def __init__(self, full, executor, observations: np.ndarray, next_change):
@@ -55,3 +58,7 @@ class Contribution:
         )
         before, after = np.split(left.cpu().numpy(), 2)
         return (before - after) / np.maximum(stop - now, 1)
+
+
+# Older experiment scripts import this name.
+Contribution = ProgressWeight

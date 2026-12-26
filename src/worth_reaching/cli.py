@@ -160,7 +160,10 @@ def _key_chain(args: argparse.Namespace) -> dict[str, object]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="wr")
+    parser = argparse.ArgumentParser(
+        prog="wr",
+        description="Worth Reaching reference experiments for OGBench Scene and Cube Double.",
+    )
     parser.add_argument(
         "--compute-config",
         type=Path,
@@ -173,7 +176,7 @@ def main() -> None:
     devices.set_defaults(run=_devices, extra="training")
     executor = commands.add_parser(
         "scene-executor",
-        help="Train a GCIVL Scene executor and measure direct success on official tasks",
+        help="Train a GCIVL executor and measure direct success on official tasks",
     )
     executor.add_argument(
         "--data-dir", type=Path, default=Path("results/datasets/ogbench")
@@ -192,7 +195,7 @@ def main() -> None:
     executor.set_defaults(run=_scene_executor, extra="ogbench")
     scene_regions = commands.add_parser(
         "scene-regions",
-        help="Compare region and point goals in closed loop on Scene tasks",
+        help="Compare region and point goals in closed loop on manipulation tasks",
     )
     scene_regions.add_argument(
         "--executor",
@@ -249,7 +252,7 @@ def main() -> None:
     scene_regions.set_defaults(run=_scene_regions, extra="ogbench")
     scene_options = commands.add_parser(
         "scene-options",
-        help="Plan with latent options and a budget-conditioned value on Scene tasks",
+        help="Plan with latent options and a budget-conditioned value on manipulation tasks",
     )
     scene_options.add_argument(
         "--regions",
@@ -329,7 +332,7 @@ def main() -> None:
     route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
     key_chain = commands.add_parser(
         "key-chain",
-        help="Train and evaluate the planner over goal-conditioned chains of key changes",
+        help="Run the reachability baseline that selects record increases in goal reachability",
     )
     key_chain.add_argument(
         "--trained",

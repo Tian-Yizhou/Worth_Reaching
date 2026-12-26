@@ -2,6 +2,10 @@
 
 Development takes place on the server. Use the project plan to choose a bounded change. For changes to an experimental claim, consult the team's local research protocol at `local-file/research_idea/research-protocol.md`. [Implementation plan](PLAN.md)
 
+## Research changes
+
+Follow the [architecture](docs/architecture.md) when crossing policy and evaluation boundaries. Identify the stage and the comparison the change enables. Keep reference results tied to the original settings. A structural diagnostic, prediction loss and paired terminal effect answer different questions. Record them separately.
+
 ## Commits
 
 - Keep each commit focused on one coherent change. Include the tests and documentation that establish the behavior in the same commit when they belong together.

@@ -1,75 +1,68 @@
-# Research architecture
+# Architecture for learning useful subgoals
 
-Use an environment-independent planner and a simulator-backed evaluator. At decision time each policy receives the public history, objective, remaining budget and any legitimate public action constraints. The evaluator owns simulator snapshots, future random keys and outcome labels. This boundary allows the same planner to operate in grid tasks, mazes and manipulation.
+[Research plan](../PLAN.md) · [Environment boundary](experiment_env.md) · [Reference networks](model_architecture.md)
 
-The networks of the current method, their losses and the planning loop are summarized in the [model architecture](model_architecture.md).
+## Question and estimand
 
-## Proposed components
+Let h be public observation and action history, g the terminal goal, B the remaining primitive actions and C an ordered tuple of intermediate targets. Fix executor π, the goal conversion procedure and a continuation policy ρ, including interruption and replanning. Define J as the probability that the task succeeds within B actions under that instruction.
 
-| Component | Inputs and outputs | Responsibility |
+For a contiguous span S of positions, measure
+
+$$
+\Delta_S(h,g,B,C;\pi,\rho) =
+J_{\pi,\rho}(h,g,B,C) - J_{\pi,\rho}(h,g,B,C_{-S}).
+$$
+
+A positive value means that explicitly supplying those instructions helped. Removing an instruction leaves the agent free to pass through the state. Progress in the physical world, utility of an instruction and utility of an individual action are distinct quantities. A training demonstration shows only one continuation. Estimating both outcomes from that observation alone requires assumptions.
+
+Effects depend on context. Two redundant instructions can each have zero effect while their joint deletion causes failure. Never sum individual effects as a route value without testing that assumption. If deletion changes the route, recompute any subsequent effects. Faster execution is a secondary outcome when both routes succeed.
+
+## Data flow
+
+```text
+Unsegmented training episodes
+    -> predictive encoder and candidate detector
+    -> ordered targets and offline training examples
+
+Public history + terminal goal + remaining actions
+    -> candidate routes -> whole-route score -> chosen route
+    -> executor-specific goal conversion -> frozen controller -> action
+    <- next public observation
+
+Evaluator -> matched resets, route interventions, outcomes and accounting
+```
+
+| Boundary | Contract | Implementation status |
 | --- | --- | --- |
-| Environment adapter | Reset or step produces public observation, action specification, terminal flags and scoreable events | Map native actions and observations, apply task termination, pin rules and wrapper versions. Provide optional privileged branching to the evaluator through a separate interface. |
-| Trajectory recorder and split manifest | Episodes and policy versions produce trajectories, snapshot references and world-group splits | Preserve action order, termination reason and data provenance. All descendants of one root episode belong to its split. |
-| History encoder and world model | Public observation and action history produces a latent state. The starting history, terminal condition and time information determine predictions for the missing middle. | Learn task-relevant middle representations from complete training traces with variable-length masks. The continuous encoder can be trained by latent prediction with outcome supervision from the task's success test, so latent distance follows what decides success. Action-conditioned forward predictions can also support execution checks. |
-| Candidate proposer | Public history, terminal objective and budget produce candidate latent routes and next targets | Sample different middles for the same start and goal using a conditional generator. Use the same candidate interface for replay comparisons and retain proposal provenance. |
-| Subgoal planner | Public history, terminal goal and budget produce a chain of subgoal regions in the abstract latent | A subgoal is a region of states that the success test cannot tell apart. The world model proposes candidates; a budget-conditioned value `Q(h, g, z, k, b)`, corrected with the agent's own outcomes, picks the chain that maximizes final success, with the terminal goal always a candidate, and switches or samples again when the duration runs out, the value drops or the observation leaves the predicted path. [Method](latent-subgoal-research.md#the-method) |
-| Task adapter | A task's own code produces, through one interface (`adapters/base.py`), its demonstrations, success test, sizes, action limit, evaluation starts and episodes | A layer between each task and the method: the adapter wraps the task's code without changing it, and the method sees only the interface, so a new environment needs one adapter and no change to the method. The success test is part of every task's definition; the method trains on it and evaluation scores with it. The OGBench manipulation tasks have adapters (`adapters/manipulation.py`, with `scene.py` and `cube.py` adding each task's success test); the `scene-*` stages take one with `--env` (default `scene`), the token pipelines do not yet. |
-| Realization and executor | The chosen region, public history and current observation produce a state trajectory and primitive actions | A generative model in the real state space produces a trajectory into the region; an executor follows it (inverse dynamics, tracker or near-goal policy, by task). In Scene (`--realize`), a flow generates 16 keyframes from the current state into the region and a tracker moves toward the next one, regenerating every 16 steps; the terminal goal is pursued by the latent-goal executor. The best result so far (arm `offline/fast_floor_route`, `--realize-route`) replaces the flow by the route executor: it sees the chosen subgoal's whole route in order and without times, and is trained on demonstrations weighted by their contribution to reaching the route's end. Elsewhere (Maze2D, BabyAI, Craftax) the latent-goal executor still pursues `z` as an option for at most `k` actions, and the controlled tasks and E1 decode `z` to an observation for observation-conditioned executors. |
-| Branch evaluator and experiment runner | Frozen starts, interventions, policies and random streams produce attempts and aggregate results | Collect interventional labels, enforce permissions, meter interactions and compute, and estimate paired outcomes. |
+| Task | Adapter supplies demonstrations, dimensions, terminal predicate and evaluation episodes. Only public inputs cross into decisions. | [TaskAdapter](../src/worth_reaching/adapters/base.py), Scene and Cube Double |
+| Representation | Produce latent targets and preserve ordering. Future observations can supply training targets only. | [Predictive completion](../src/worth_reaching/models/continuous_completion.py), [Same](../src/worth_reaching/models/same.py) |
+| Instruction | Store intermediate targets in order and keep the terminal target separate. No episode ID, label, future action or simulator state belongs in a policy target. | [Route](../src/worth_reaching/planning/route.py), used in [key-chain decisions](../src/worth_reaching/planning/key_chain.py) |
+| Scoring | Estimate terminal success for a whole route under a given budget and executor. Compare paired routes to estimate deletion effects. | [ReachNet and ChainValue](../src/worth_reaching/models/key_chain.py) are demonstration baselines. Paired scoring is planned. |
+| Planning | Generate candidates from public context. Include direct pursuit explicitly in the proposed planner. Preserve ordering and allow different lengths. | [Options](../src/worth_reaching/planning/options.py) and key-chain are references. Key-chain proposes direct pursuit only when a sampled chain reduces to it. |
+| Execution | Convert targets into the policy's native format. Keep the interface, weights and cadence fixed within each comparison. | [Route executor](../src/worth_reaching/models/route_executor.py) and [GCIVL](../src/worth_reaching/models/gcivl.py) exist. HIQL is future work. |
+| Measurement | Own the reset seeds, random streams, interventions, labels and aggregation. | Existing [evaluation runners](../src/worth_reaching/evaluation/) support baselines. A deletion runner is the next milestone. |
 
-The `src/worth_reaching/` package groups code by responsibility.
+### Route semantics
 
-| Package | Current responsibility |
-| --- | --- |
-| `tasks/ogbench_manipulation/` | Adapt the OGBench manipulation simulators and its task rules, expose public observations and actions, and support evaluator-controlled resets |
-| `data/` | Represent public completion examples and masked trajectory windows, read shared OGBench archives and record experiment artifacts |
-| `models/` | Encode observations by reconstruction or by latent prediction with outcome supervision, predict masked latent positions and sample residual trajectories |
-| `data/tokens.py`, `models/transformer.py` | Tokenize flat public observations per task; Transformer encoder with slot pooling, causal predictor, DiT velocity field and slot pooling for the value and executor heads |
-| `models/option_value.py` | Label hindsight options from an archive and fit the budget-conditioned option value with semi-Markov expectile backups; online, freeze that state value as a prior and fit a posterior on the planner's own choices, or fit it by policy iteration on a greedy planner's returns; optionally value the goal with its own head fitted on goal trials |
-| `models/training.py` | Configure Lightning trainers, step-indexed batches, checkpoints and logs |
-| `evaluation/` | Region calibration and arms, the closed-loop goal pursuit and option-planner runs, and the key-chain run |
-| `cli.py` | Connect configurations to training and evaluation commands |
-| `planning/goals.py` | Share stage semantics for every task: pursue declared goals in order until arrival, deadline or termination, abandon the rest after a miss, and record how each stage ended. The task supplies the target its executor consumes and the arrival rule |
-| `planning/receding_goals.py` | Replan decoded goals from public observation and action histories for the continuous tasks |
-| `planning/options.py` | Choose latent options and their durations with a budget-conditioned value, with the encoded terminal goal as one candidate, and switch or sample new candidates on demand; optionally keep the goal unless a held-out advantage justifies leaving it, and snap candidates to encoded archive states |
-| `evaluation/abstraction.py`, `planning/paths.py` | Train and reload the abstract world model of a two-module run, and the two ablations of realization: the full-latent path model with its waypoint follower, and the region executor on abstract goals |
-| `adapters/` | The task interface (`base.py`: `TaskAdapter`, `Episodes`), the shared OGBench manipulation adapter, the Scene and Cube Double adapters and the registry `adapter(name)` |
-| `models/route_executor.py`, `models/same.py`, `models/contribution.py`, `evaluation/route_executor.py` | The route executor: a flow over 16 keyframes conditioned on the current state and up to 8 route points in order; the `Same` network on abstract latents (does a state still pass the success test with an anchor as its goal) and the key changes it finds; the contribution of a demonstration stretch by the latent-goal GCIVL value; training on a finished scene-options run through the task adapter (`wr scene-route-executor`) and reloading checked against the abstract world model |
-| `models/realization.py`, `planning/realization.py`, `evaluation/realization.py` | The method's realization in Scene: a flow over state-space keyframes conditioned on the current state, a span and an abstract region, a tracker toward a keyframe at most 16 steps ahead, and the follower that generates, tracks and regenerates; training, saving (`realizer.json`) and reloading. `RouteFollower` follows a whole route with the route executor and the same tracker |
-| `models/key_chain.py`, `planning/key_chain.py`, `evaluation/key_chain.py` | The current planner line: the reach probability `P(s, g)` from whole demonstrations, goal-conditioned key points that raise it, a masked completion over chains of key points fine-tuned toward the fills a whole-chain value rates highest, and a planner that follows the best proposed chain with the route executor |
+`Route(goal, intermediates)` stores a tuple with no padding or assigned durations. `targets` appends the terminal goal for execution. `without(i, j)` removes exactly the nonempty half-open interval [i, j), including repeated target values by position. A direct route has no intermediates. Array payloads are shared and treated as read-only. Keep mutable controller state separate for every rollout.
 
-Group tasks that share simulator behavior in one family. For example, Scene uses the OGBench reset and step implementation in `tasks/ogbench_manipulation/environment.py`, and its preset selects the observation schema, goals and action limit. A new family can follow the PointMaze or dependency-grid layout and register its commands from a lightweight `cli.py`, so listing commands works without installing simulator extras.
+The current chain model uses a fixed slot tensor and a normalized budget. Its adapter still cuts duplicate points and goal padding before scoring. Keep model-specific limits, encodings and normalization at the model boundary. Log actual executed targets, including any truncation. In paired experiments reject routes beyond executor capacity before creating arms, so deleting one point cannot accidentally expose an extra target.
 
-The Scene runners assemble the task adapter, completion model and controller. The model consumes public histories, goal observations, remaining action budgets and query offsets. The task loader checks the observation and action shapes against its archive schema. Both use the continuous completion model in `models/continuous_completion.py` and the window types in `data/trajectory_windows.py`. The dependency grid and budgeted routes use the discrete-action predictor in `models/completion.py`.
+### Separate training signals
 
-The trajectory completion model will use public data from `data/`. Its executor will consume public observations and emit primitive actions. Evaluation owns simulator snapshots and restores them for matched repeats. [Trajectory completion design](trajectory-completion.md)
+- Masked latent prediction models what is predictable. Terminal success supervision and cross-episode invariance add information. Record each source independently.
+- The reachability baseline keeps record increases of P(state, goal). Its labels depend on sampled demonstration goals.
+- [ProgressWeight](../src/worth_reaching/models/contribution.py) weights reference executor training with estimated progress per action. The older name `Contribution` remains importable.
+- A proposed offline proxy can predict the value of providing context to an action model. Even perfectly predictable play may be useless. Only matched execution tests the effect on success. Never use development or test outcomes as training targets.
 
-## Training on multiple devices
+## Evaluation
 
-New model training uses PyTorch Lightning. Lightning runs DDP on one host and manages checkpointing and logging for each stage. A step-indexed sampler supplies the same global batch across device counts. A row mask excludes padding, and the loss uses the global count of valid elements to preserve its weighting under DDP. A stateful dataloader saves its cursor with the optimizer and model. Scene can evaluate independent starts in CPU processes after training. Frozen Scene evaluation also supports an experimental CUDA physics path through Warp. Each evaluator keeps both arms of a matched start together. [Lightning Trainer](https://lightning.ai/docs/pytorch/stable/core-api/trainer) · [Scene evaluation backends](experiments.md#compare-native-cpu-and-batched-cuda-scene-evaluation)
+1. Sample the first route once from the original reset. Freeze it before observing any outcome. Construct direct, full and deletion variants in the evaluator. Pair using task, seed, policy checkpoint and proposal draw. For later decisions, replay a common prefix and verify public history before intervention.
+2. Start fresh episodes with identical reset seeds. Check identical start and goal. Preserve the same primitive-action budget, controller initialization, interruption rules and continuation policy. Couple independent per-stage random streams where doing so preserves each arm's distribution. Keep simulator snapshots outside deployment and test.
+3. Count every attempt including abandoned targets, timeouts and success on the last action. Report final success, first success step, decisions, calls and interaction counts by arm. Distinguish the direct instruction control under shared replanning from a direct-only policy that never replans.
+4. Aggregate paired differences by start, average tasks equally and report uncertainty over starts and training seeds separately. Selection and evaluation of a best candidate must use independent repeats. Record failures and missing pairs.
+5. Separate train demonstrations, validation, development resets and untouched final evaluation. Report offline and online data budgets individually. Match the task predicate access, compute and training data when isolating a component.
 
-## Execution and data contracts
+## Scope of this refactor
 
-1. A collector creates root episodes and records the public prefix, behavior policy and observable task outcomes. An adapter can additionally emit an opaque snapshot handle into a private store.
-2. The branch evaluator names an action or waypoint and a deadline before rollout. It restores a start, forks the random stream, applies the intervention, then runs the declared continuation policy. Exact replay and fresh stochastic continuations are distinct sampling modes.
-3. An attempt record carries the root world and episode IDs, prefix index, public history reference, option or action ID, region and proposer versions where applicable, policy and encoder versions, budget, random-stream group, arrival outcome, terminal outcome, elapsed steps and termination reason. A training loader exposes an explicit allowlist of fields. A hindsight-achieved goal and a prospectively attempted goal have distinct labels.
-4. At inference, the planner encodes the latest public history, scores alternatives using its learned models, and gives the executor a target and time budget. The next observation closes the loop. For a direct planner the executor targets the terminal objective. Results record when a waypoint completes, times out, becomes infeasible, or is replaced.
-5. Each run stores an experiment configuration, dependency versions, code revision, seed and split manifests, dataset or checkpoint identifiers, and metric definitions. Complete traces, logs and checkpoints live in the Git-ignored `results/` directory at the repository root. Commit small manifests or representative fixtures where redistribution permits.
-
-## First interface checks
-
-Test termination at the action limit and success on the last allowed action. Check that restoring a branch reproduces its public prefix and leaves the source episode intact. Perturb privileged fields while holding the public history fixed and compare the serialized policy input. Verify that an executor evaluated against a frozen waypoint uses the same encoder version and arrival rule that defined that waypoint.
-
-## Latent predictor
-
-The first trainer learns an observation autoencoder on masked training observations and freezes its encoder and decoder. Both predictors use that same target representation, initial predictor weights and sampled batches. A GRU summarizes public observations and their incoming actions. The predictor receives that history representation, the time remaining and the requested time offsets. The goal-conditioned arm also receives the public task identifier. It is trained to predict the encoded observation at each requested position.
-
-The trainer pads the recent history and uses evenly spaced queries across longer masks to bound batch size. Only the public-input packer feeds prediction. Target observations are encoded separately for training and metrics. The decoder translates predictions into observation space for diagnostics. The model saves inference weights, architecture and training settings. [Predictor checkpoint selection](experiments.md#select-a-predictor-checkpoint)
-
-## Sampled routes and attempts
-
-The residual flow learns the difference between a frozen prediction and an encoded demonstration for the complete interior window. It conditions on the starting observation, the goal and the frozen prediction. Each draw decodes to a route and declares intermediate targets with attempt deadlines. After arrival or timeout the same controller continues toward the terminal objective with the remaining budget. The evaluation runner supplies repeat streams, pairs those streams across candidates and saves the attempted latent target separately from the observed results.
-
-## OGBench manipulation benchmarks
-
-Scene uses the OGBench state archive loader, continuous goal-conditioned cloning model, masked completion and receding-goal planner. The benchmark preset specifies the observation width, archive and official action limit. The loader reads public observations, five-dimensional actions and episode markers. The evaluator seeds a persistent action space because OGBench samples actions while constructing the goal observation. It regenerates the exact public start and goal and verifies MuJoCo integration state before the second arm. Simulator integration state and native success events stay inside evaluation. [Scene protocol](experiments.md#run-state-based-ogbench-scene)
+The shared route type is the only new runtime abstraction. Existing CLI names, checkpoint schemas, budget semantics and planner policies remain available. The next implementation should exercise one paired experiment before committing to a learned scorer, a new generator or a universal policy interface.

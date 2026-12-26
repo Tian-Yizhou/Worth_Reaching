@@ -20,7 +20,7 @@ from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.evaluation.abstraction import load_abstraction, world_models_sha
 from worth_reaching.evaluation.realization import REALIZATION
-from worth_reaching.models.contribution import Contribution, next_changes
+from worth_reaching.models.contribution import ProgressWeight, next_changes
 from worth_reaching.models.realization import Realization, RealizationConfig
 from worth_reaching.models.route_executor import RouteExecutor, fit_route_executor
 from worth_reaching.models.same import fit_same
@@ -61,7 +61,7 @@ def run(
         np.savez_compressed(
             out / "key-changes.npz", next_change=changes, rest=np.array(same.rest)
         )
-        contribution = Contribution(full, executor, data.observations, changes)
+        contribution = ProgressWeight(full, executor, data.observations, changes)
     config = RealizationConfig(updates=updates)
     model = fit_route_executor(
         data,

@@ -26,6 +26,7 @@ import numpy as np
 from worth_reaching.models.key_chain import CHAIN, KeyChainModels
 from worth_reaching.models.training import stream_seed
 from worth_reaching.planning.realization import RouteFollower
+from worth_reaching.planning.route import Route
 
 
 @dataclass
@@ -64,7 +65,7 @@ class KeyChainPlanner:
     def _alike(self, a: np.ndarray, b: np.ndarray) -> bool:
         return bool(self.same(a[None], b[None])[0] >= 0.5)
 
-    def _cut(self, chain: np.ndarray, state: np.ndarray) -> list[np.ndarray]:
+    def _cut(self, chain: np.ndarray, state: np.ndarray) -> Route[np.ndarray]:
         """The chain's points up to the first that is the goal, without points the
         state or the previous point already is."""
         kept: list[np.ndarray] = []
@@ -75,7 +76,7 @@ class KeyChainPlanner:
             previous = kept[-1] if kept else state
             if not self._alike(previous, point):
                 kept.append(point)
-        return kept + [self.goal]
+        return Route(self.goal, tuple(kept))
 
     def _decide(self, state: np.ndarray, trigger: str) -> None:
         self.log.triggers[trigger] = self.log.triggers.get(trigger, 0) + 1
@@ -87,13 +88,13 @@ class KeyChainPlanner:
             stream_seed(self.key, self.step, 1),
         )
         chains = [self._cut(chain, state) for chain in sampled]
-        candidates = [chain[:-1] for chain in chains]  # the goal is implied
+        candidates = [list(chain.intermediates) for chain in chains]
         remaining = (self.limit - self.step) / self.limit
         values = self.models.score(
             self.history, state, self.goal, candidates, remaining
         )
         best = int(np.argmax(values))
-        self.chain = list(candidates[best]) + [self.goal]
+        self.chain = list(chains[best].targets)
         self.anchor = state
         self.follower = RouteFollower(
             self.route,

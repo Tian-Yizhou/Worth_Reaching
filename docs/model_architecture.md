@@ -1,6 +1,8 @@
-# Model Architecture
+# Reference networks and training recipes
 
-A text version of the method and of the code as it runs now. The current experiments use the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
+> This document describes earlier option and route models. For the current route interface and planned measurement, see the [architecture](architecture.md). The key-chain baseline (archived) uses a separate completion and value.
+
+These experiments used the `transformer` backbone on tokenized observations (Scene, BabyAI, Craftax-Classic). The `mlp` backbone (flat observations, every module an MLP) keeps the same stages and interfaces and stays as an internal baseline. Sizes are the Scene settings unless stated otherwise. [Architecture of the code](architecture.md) · [Experiments](experiments.md)
 
 ## The method
 
