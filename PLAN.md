@@ -24,6 +24,8 @@ First [check ranking and candidate coverage](docs/experiments.md#test-route-rank
 
 **Decision.** Require a paired gain in terminal success and inspect per-task regressions on both development environments before advancing the generality claim. If scores improve only on demonstration structure, diagnose proposal coverage, scoring and execution separately.
 
+Compare the [shared predictor](docs/architecture.md#unified-world-model-experiment) with the reference planner under fixed controllers and development resets.
+
 ## 4. Transfer across executors
 
 Compare each original policy with a version that consumes the same planner's instructions. Start with the existing GCIVL infrastructure, then add HIQL with its low-level weights and cadence frozen. Match any goal conversion or realization model in controls. Separate frozen transfer from refitting. Reserve another environment for later evaluation without tuning.

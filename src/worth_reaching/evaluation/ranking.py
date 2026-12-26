@@ -110,6 +110,26 @@ def _shard(adapter, files, jobs):
         env.close()
 
 
+def execute_routes(
+    adapter: TaskAdapter,
+    files: tuple[Path, Path],
+    jobs: list[tuple[Path, int]],
+    workers: int,
+) -> None:
+    """Run fixed instructions under paired controller streams."""
+    workers = min(workers, len(jobs))
+    if workers == 1:
+        _shard(adapter, files, jobs)
+    else:
+        with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+            futures = [
+                pool.submit(_shard, adapter, files, jobs[i::workers])
+                for i in range(workers)
+            ]
+            for future in futures:
+                future.result()
+
+
 def _choose(screen, seed):
     """Prefer direct on a tie, otherwise break ties independently of score and order."""
     winners = np.flatnonzero(screen == np.max(screen))
@@ -302,17 +322,7 @@ def run(
             jobs.extend((path, i) for i in range(pool["n"] + 2))
     finally:
         env.close()
-    workers = min(workers, len(jobs))
-    if workers == 1:
-        _shard(adapter, files, jobs)
-    else:
-        with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
-            futures = [
-                pool.submit(_shard, adapter, files, jobs[i::workers])
-                for i in range(workers)
-            ]
-            for future in futures:
-                future.result()
+    execute_routes(adapter, files, jobs, workers)
     result = _report(paths)
     result["seconds"] = monotonic() - started
     write_json(out / "summary.json", result)

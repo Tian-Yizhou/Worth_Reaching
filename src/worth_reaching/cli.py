@@ -174,6 +174,38 @@ def _deletion(args: argparse.Namespace) -> dict:
     )
 
 
+def _unified_eval(args: argparse.Namespace) -> dict:
+    from worth_reaching.adapters import adapter
+    from worth_reaching.evaluation.unified_jepa import evaluate
+
+    return evaluate(
+        args.trained,
+        args.reference,
+        args.out,
+        adapter(args.env),
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        repeats=args.eval_repeats,
+        offset=args.eval_offset,
+        samples=args.samples,
+        workers=args.eval_workers,
+    )
+
+
+def _unified(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.unified_jepa import train
+
+    return train(
+        args.source,
+        args.out,
+        _task(args),
+        episodes=args.episodes,
+        windows=args.windows,
+        updates=args.updates,
+        batch_size=args.batch_size,
+        seed=args.seed,
+    )
+
+
 def _ranking(args: argparse.Namespace) -> dict:
     from worth_reaching.adapters import adapter
     from worth_reaching.evaluation.ranking import run
@@ -449,6 +481,38 @@ def main() -> None:
         help="Also delete contiguous multi-point spans",
     )
     deletion.set_defaults(run=_deletion, extra="ogbench")
+    compare = commands.add_parser(
+        "unified-eval",
+        help="Compare imagined and critic rankings on matched development starts",
+    )
+    for arg in ("trained", "reference", "out"):
+        compare.add_argument("--" + arg, type=Path, required=True)
+    compare.add_argument("--task", type=int, choices=TASKS, action="append")
+    compare.add_argument("--eval-repeats", type=int, default=1)
+    compare.add_argument("--eval-offset", type=int, default=0)
+    compare.add_argument("--eval-workers", type=int, default=1)
+    compare.add_argument(
+        "--samples", type=int, default=2, help="Imagined controller draws per route"
+    )
+    compare.set_defaults(run=_unified_eval, extra="ogbench")
+    unified = commands.add_parser(
+        "unified-jepa",
+        help="Train one bidirectional model for completion and action prediction",
+    )
+    unified.add_argument("--source", type=Path, required=True)
+    unified.add_argument("--out", type=Path, required=True)
+    unified.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    for name, default in [
+        ("episodes", 32),
+        ("windows", 8192),
+        ("updates", 500),
+        ("batch-size", 64),
+        ("seed", 7),
+    ]:
+        unified.add_argument("--" + name, type=int, default=default)
+    unified.set_defaults(run=_unified, extra="ogbench")
     ranking = commands.add_parser(
         "route-ranking",
         help="Test frozen trajectory ranking and candidate coverage on development starts",
@@ -510,6 +574,8 @@ def main() -> None:
     trajectory.set_defaults(run=_trajectory, extra="ogbench")
     for command in (
         trajectory,
+        unified,
+        compare,
         ranking,
         deletion,
         executor,

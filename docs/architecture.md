@@ -32,6 +32,27 @@ The two route Transformers solve different problems. The predictor needs access 
 
 **[Two execution checks](experiments.md#test-route-ranking-and-candidate-coverage) come first.** Freeze the candidate pool per development start. Compare the top-ranked route to direct and matched random choices with the same budget, controller and continuation. Separately, measure whether any candidates help under independent selection and evaluation repeats. Include an equal-length content swap and a reversal of the same targets. A changed score measures sensitivity. Only paired rollouts can say whether the ordering helped. Report the goal-only policy without switches separately.
 
+## Unified world model experiment
+
+[Train and evaluate](experiments.md#unified-world-model) · [Predictor](../src/worth_reaching/models/unified_jepa.py) · [Imagined execution](../src/worth_reaching/planning/unified_jepa.py)
+
+**Question.** Can one bidirectional Transformer infer missing intentions and also forecast what happens when a frozen controller acts on those intentions? This uses the shared-weight idea of [Masked Trajectory Models](https://arxiv.org/abs/2305.02968) and the action-conditioned latent prediction principle of [V-JEPA 2-AC](https://arxiv.org/abs/2506.09985). In offline planning, the states reached during optimization can differ from the training distribution, a problem studied in [MOPO](https://arxiv.org/abs/2005.13239).
+
+Keep the encoder and controller fixed. The model shares three attention layers, the state-action embedding, a missing token and the latent readout. It has two views of play.
+
+1. **Completion.** Given the public history, current latent, goal, budget and visible instructions, hide a nonempty contiguous span or all intermediate points in successful hindsight examples. Regress the normalized frozen embeddings of the hidden points. At inference, fill each possible length once, preserving fixed anchors. The conditional mean can average incompatible futures. There is no learned length allocation, flow, critic or guidance inside this model.
+2. **Dynamics.** Let x be the concatenation of the normalized frozen embedding and normalized public observation. Given only x and a primitive action, predict a change in x. The observation projection lets the existing tracker and keyframe generator act again. Use four consecutive recorded actions from an arbitrary episode segment, feeding each forecast into the next step. With D the per-feature training standard deviation of one-step changes, the loss is
+
+$$
+L=L_{gap}+\frac{1}{4}\sum_{k=1}^4
+\frac{\operatorname{MSE}(e_{k,z},0)+\operatorname{MSE}(e_{k,o},0)}{k},
+\qquad e_k=D^{-1}(\hat x_{t+k}-x_{t+k}).
+$$
+
+The initial state is observed once. Neither intention tokens nor future observations enter the transition. This first dynamics model assumes the public state suffices. Older history and a planned suffix affect proposals. The controller maps the complete route and simulated observations to actions, so its responses mediate the route's effects. A route can change the simulated future only through actions.
+
+**Ranking.** For every controller draw, refresh keyframes every 16 actions, track the next keyframe and advance the learned dynamics through the remaining budget. Average the negative minimum normalized latent MSE to the terminal goal over draws. Include steps 1 through the last action. Only controller randomness varies across draws. Errors in dynamics, public observation prediction and goal distance can all change the ranking. Always compare held-out rollouts against persistence and shuffled actions before interpreting execution.
+
 ## Secondary measurement
 
 Let h be public observation and action history, g the terminal goal, B the remaining primitive actions and C an ordered tuple of intermediate targets. Fix executor π, the goal conversion procedure and a continuation policy ρ, including interruption and replanning. Define J as the probability that the task succeeds within B actions under that instruction.

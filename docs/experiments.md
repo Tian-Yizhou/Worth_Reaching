@@ -335,3 +335,24 @@ Use the matching trained directory for `--env cube-double`. Each task gets `--ev
 - **Order and content.** Take the highest-scoring route with at least two intermediate targets. Reverse only its intermediates and separately resample a route at its length with an independent proposal seed. Evaluate both on the same trial draws. They cannot win selection or enter `uniform`. The anchor was chosen by score, so a positive predicted margin alone is weak evidence.
 - **Cost.** With seven available slots, the pool contains N = 1 + 7 × draws routes. Each start costs N × screen + (N + 2) × trials episodes. One draw per length gives eight candidates and eighteen episodes at the settings above. The default two draws give fifteen candidates. Use multiple screening and evaluation draws for stronger comparisons.
 - **Records.** Read the checkpoint hashes and protocol in `manifest.json`. Each task/start directory contains `pool.json` (direct first, then generated candidates, then reversed and resampled controls), `route-I.json` with outcomes, steps and keyframe calls, and `paired.json` with selected indices and effects. `summary.json` separates interaction counts, task means and paired contrasts. Intervals resample starts within tasks conditional on the checkpoint and realized controller draws. Few starts can give degenerate intervals. Keep different training seeds separate.
+
+## Unified world model
+
+Use the same frozen source as the [trajectory model](#train-and-evaluate-trajectory-jepa) and a fitted reference checkpoint. [Learning objective and assumptions](architecture.md#unified-world-model-experiment)
+
+```bash
+uv run --no-sync wr unified-jepa --env scene --source results/reach-abstract/scene-7 \
+  --episodes 32 --windows 8192 --updates 500 --batch-size 64 --seed 7 \
+  --out results/unified-scene
+
+OMP_NUM_THREADS=1 uv run --no-sync wr unified-eval --env scene \
+  --trained results/unified-scene --reference results/trajectory-scene \
+  --out results/unified-scene-dev --eval-offset 120 --eval-repeats 2 \
+  --samples 2 --eval-workers 4
+```
+
+Change the environment and all checkpoint paths together for Cube Double. Use fresh output directories. Training needs the original play archives. It saves `unified.pt`, the resolved manifest, masked completion error and multi-step validation errors under recorded and shuffled action sequences. Persistence copies the initial latent. The diagnostic uses the same starts across horizons supported by the archive. Evaluation uses the task action limit.
+
+Each start has one direct route, seven reference proposals with one draw per nonempty length and seven conditional means from the unified predictor. Before running any controller in the environment, freeze both rankers' scores on all 15 instructions. Each generator competes with direct inside its own pool of eight. Compare `reference_critic`, `reference_imagine`, `unified_critic` and `unified_imagine`. The first word identifies the generator. The second identifies the ranking method. The imagination score requires additional model calls. This comparison measures execution under equal action budgets and equal candidate counts. It does not isolate weight sharing or match planning compute.
+
+`--samples` controls imagined controller draws, shared across alternatives and separate from actual execution. Keep task order, offset and batch composition fixed for exact replay of those draws. Each instruction is executed once on the same public reset and controller stream. No high-level switches occur. `*_same_length` measures agreement on pairs with equal length and different execution outcomes, giving half credit to ties. Average pairs within starts and eligible starts within tasks. Check sample counts and paired intervals in `summary.json`. The 15 outcomes and pre-execution scores are retained under each task and seed. These are development diagnostics only.

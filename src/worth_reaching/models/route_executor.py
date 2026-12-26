@@ -216,16 +216,27 @@ class RouteExecutor:
     def region_size(self) -> int:
         return self.model.region_size
 
-    def _inputs(self, state, routes):
+    def pack_routes(self, routes):
+        """Pack ordered targets for either real or imagined tracking."""
         points = np.zeros((len(routes), POINTS, self.region_size), np.float32)
         present = np.zeros((len(routes), POINTS), bool)
         for i, route in enumerate(routes):
             route = route[-POINTS:]
             points[i, POINTS - len(route) :] = route
             present[i, POINTS - len(route) :] = True
-        flat, slots = route_input(points, present)
+        return route_input(points, present)
+
+    def _inputs(self, state, routes):
+        flat, slots = self.pack_routes(routes)
         state = np.repeat(((state - self.mean) / self.scale)[None], len(routes), 0)
         return state, flat, slots
+
+    @torch.no_grad()
+    def integrate(self, condition: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Transform supplied keyframe noise using the frozen controller flow."""
+        for i in range(16):
+            x = x + self.model(x, x.new_full((len(x), 1), i / 16), condition) / 16
+        return x
 
     @torch.no_grad()
     def plans(self, state, route, seed: int, samples: int = 1):
@@ -240,9 +251,7 @@ class RouteExecutor:
             (samples, KEYS * len(state)),
             generator=torch.Generator().manual_seed(seed),
         )
-        for i in range(16):
-            x = x + self.model(x, x.new_full((samples, 1), i / 16), condition) / 16
-        x = x.numpy().reshape(samples, KEYS, -1)
+        x = self.integrate(condition, x).numpy().reshape(samples, KEYS, -1)
         keys = state + x * self.step_scale
         return keys, np.broadcast_to(STEPS, (samples, KEYS))
 
