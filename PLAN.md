@@ -24,7 +24,11 @@ First [check ranking and candidate coverage](docs/experiments.md#test-route-rank
 
 **Decision.** Require a paired gain in terminal success and inspect per-task regressions on both development environments before advancing the generality claim. If scores improve only on demonstration structure, diagnose proposal coverage, scoring and execution separately.
 
-Compare the [shared predictor](docs/architecture.md#unified-world-model-experiment) with the reference planner under fixed controllers and development resets.
+### What to predict
+
+Keep [primitive-action prediction](docs/architecture.md#unified-world-model-experiment) as a diagnostic. Focus JEPA on sparse changes that matter for the goal. Leave detailed state trajectories to the conditional flow executor and primitive actions to its tracker.
+
+For the next comparison, fix the history, current state, budget, goal and intended suffix. Can the model rank an empty gap and alternative fills by terminal success under the same executor? Use independent execution repeats to check the selected fill. Report the goal-only instruction separately when the suffix is nonempty. Masked reconstruction can reward predictable distractions, so require a paired execution gain before calling a change useful.
 
 ## 4. Transfer across executors
 

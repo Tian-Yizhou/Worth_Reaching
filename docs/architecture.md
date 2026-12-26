@@ -14,6 +14,12 @@ For context X = (history, current state, goal, remaining budget), write the part
 4. **Guidance.** During the second half of training, in half the proposal examples, score the observed fill, empty gap and two order-preserving random subsets jointly with the visible anchors. Distill the top fill and its length. The other examples retain the demonstration targets. Never assign synthetic edits the demonstration outcome. The critic has separate parameters, clipping and sampling streams.
 5. **Planning.** Cover every feasible length including zero and allocate additional nonempty draws by the learned length distribution. Integrate the conditional flow for eight steps, clamping visible anchors. Score the entire route once per candidate. The supplied executor fits seven intermediates and the terminal target. On reaching the first point or settling in a changed state, compare unrestricted planning with filling before the remaining suffix. The frozen executor generates keyframes and the tracker emits primitive actions. The goal-only control has no intermediate instructions or high-level switches.
 
+### Planning and execution
+
+JEPA should infer sparse changes in latent space. The planning objective is the chance of terminal success within the budget under a fixed executor and continuation rule. Compare complete instructions, including any retained suffix. For example, omitting C from [C, D, E, F] leaves [D, E, F]. Sending [F] alone asks a different question. A hindsight observation of C in play provides a completion target, but says little about the effect of instructing the executor to pursue C.
+
+The execution flow conditions on the current observation and the ordered instruction. It generates a concrete trajectory of public state keyframes. The tracker translates that trajectory into actions. This flow is distinct from the optional flow over latent proposals in the reference planner. Even [F] alone can produce a complex sequence of movements.
+
 ### What the architecture requires
 
 For A → B → [gap] → D → E → F, the observation at B and the actions already taken are evidence. D and E are *intentions*. They can constrain the proposed gap even though no observations after B are available. F and the budget stay fixed across alternatives. Compare the empty gap, C1, C2 and longer fills as complete instructions. Only an empty gap with no other anchors means direct pursuit.
@@ -36,6 +42,8 @@ The two route Transformers solve different problems. The predictor needs access 
 
 [Train and evaluate](experiments.md#unified-world-model) · [Predictor](../src/worth_reaching/models/unified_jepa.py) · [Imagined execution](../src/worth_reaching/planning/unified_jepa.py)
 
+**Scope.** This diagnostic adds one-step observation prediction so a frozen tracker can run inside an imagined rollout. The main planner can delegate these details to the executor.
+
 **Question.** Can one bidirectional Transformer infer missing intentions and also forecast what happens when a frozen controller acts on those intentions? This uses the shared-weight idea of [Masked Trajectory Models](https://arxiv.org/abs/2305.02968) and the action-conditioned latent prediction principle of [V-JEPA 2-AC](https://arxiv.org/abs/2506.09985). In offline planning, the states reached during optimization can differ from the training distribution, a problem studied in [MOPO](https://arxiv.org/abs/2005.13239).
 
 Keep the encoder and controller fixed. The model shares three attention layers, the state-action embedding, a missing token and the latent readout. It has two views of play.
@@ -51,7 +59,7 @@ $$
 
 The initial state is observed once. Neither intention tokens nor future observations enter the transition. This first dynamics model assumes the public state suffices. Older history and a planned suffix affect proposals. The controller maps the complete route and simulated observations to actions, so its responses mediate the route's effects. A route can change the simulated future only through actions.
 
-**Ranking.** For every controller draw, refresh keyframes every 16 actions, track the next keyframe and advance the learned dynamics through the remaining budget. Average the negative minimum normalized latent MSE to the terminal goal over draws. Include steps 1 through the last action. Only controller randomness varies across draws. Errors in dynamics, public observation prediction and goal distance can all change the ranking. Always compare held-out rollouts against persistence and shuffled actions before interpreting execution.
+**Ranking.** For every controller draw, refresh keyframes every 16 actions, track the next keyframe and advance the learned dynamics through the remaining budget. Average the negative minimum normalized latent MSE to the terminal goal over draws. Include steps 1 through the last action. Even exact forecasts can rank instructions incorrectly by this score. A route that always narrowly misses can have a smaller mean minimum distance than one that often succeeds but sometimes fails by a large margin. Only controller randomness varies across draws. Errors in dynamics, public observation prediction and goal distance can all change the ranking. Always compare held-out rollouts against persistence and shuffled actions before interpreting execution.
 
 ## Secondary measurement
 

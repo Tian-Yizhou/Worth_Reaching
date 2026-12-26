@@ -28,7 +28,7 @@ uv run --no-sync pytest -m slow
 
 ## What runs today
 
-The [unified JEPA experiment](docs/experiments.md#unified-world-model) shares one bidirectional predictor across goal-conditioned infilling and action-conditioned dynamics. Use `wr unified-jepa --help` for offline training and `wr unified-eval --help` to compare generation and ranking separately. The original planner remains the reference.
+The main planner proposes sparse latent changes. Conditional flow matching generates state keyframes for the tracker. The [unified JEPA diagnostic](docs/experiments.md#unified-world-model) shares one bidirectional predictor across goal-conditioned infilling and action-conditioned dynamics. Use `wr unified-jepa --help` for offline training and `wr unified-eval --help` to compare generation and ranking separately. The original planner remains the reference.
 
 Run [trajectory JEPA](docs/experiments.md#train-and-evaluate-trajectory-jepa) with a frozen encoder and route executor. The model accepts latent states, public actions and the remaining fraction of the task budget.
 
