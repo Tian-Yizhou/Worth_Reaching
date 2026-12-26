@@ -37,10 +37,10 @@ Evaluator -> matched resets, route interventions, outcomes and accounting
 | Task | Adapter supplies demonstrations, dimensions, terminal predicate and evaluation episodes. Only public inputs cross into decisions. | [TaskAdapter](../src/worth_reaching/adapters/base.py), Scene and Cube Double |
 | Representation | Produce latent targets and preserve ordering. Future observations can supply training targets only. | [Predictive completion](../src/worth_reaching/models/continuous_completion.py), [Same](../src/worth_reaching/models/same.py) |
 | Instruction | Store intermediate targets in order and keep the terminal target separate. No episode ID, label, future action or simulator state belongs in a policy target. | [Route](../src/worth_reaching/planning/route.py), used in [key-chain decisions](../src/worth_reaching/planning/key_chain.py) |
-| Scoring | Estimate terminal success for a whole route under a given budget and executor. Compare paired routes to estimate deletion effects. | [ReachNet and ChainValue](../src/worth_reaching/models/key_chain.py) are demonstration baselines. Paired scoring is planned. |
+| Scoring | Estimate terminal success for a whole route under a given budget and executor. Compare paired routes to estimate deletion effects. | [ReachNet and ChainValue](../src/worth_reaching/models/key_chain.py) are demonstration baselines. First-decision deletion effects can be measured in development. |
 | Planning | Generate candidates from public context. Include direct pursuit explicitly in the proposed planner. Preserve ordering and allow different lengths. | [Options](../src/worth_reaching/planning/options.py) and key-chain are references. Key-chain proposes direct pursuit only when a sampled chain reduces to it. |
 | Execution | Convert targets into the policy's native format. Keep the interface, weights and cadence fixed within each comparison. | [Route executor](../src/worth_reaching/models/route_executor.py) and [GCIVL](../src/worth_reaching/models/gcivl.py) exist. HIQL is future work. |
-| Measurement | Own the reset seeds, random streams, interventions, labels and aggregation. | Existing [evaluation runners](../src/worth_reaching/evaluation/) support baselines. A deletion runner is the next milestone. |
+| Measurement | Own the reset seeds, random streams, interventions, labels and aggregation. | Existing [evaluation runners](../src/worth_reaching/evaluation/) support baselines. [Route deletion](experiments.md#paired-route-deletion) measures paired effects. |
 
 ### Route semantics
 
@@ -63,6 +63,6 @@ The current chain model uses a fixed slot tensor and a normalized budget. Its ad
 4. Aggregate paired differences by start, average tasks equally and report uncertainty over starts and training seeds separately. Selection and evaluation of a best candidate must use independent repeats. Record failures and missing pairs.
 5. Separate train demonstrations, validation, development resets and untouched final evaluation. Report offline and online data budgets individually. Match the task predicate access, compute and training data when isolating a component.
 
-## Scope of this refactor
+## Reference experiment boundary
 
-The shared route type is the only new runtime abstraction. Existing CLI names, checkpoint schemas, budget semantics and planner policies remain available. The next implementation should exercise one paired experiment before committing to a learned scorer, a new generator or a universal policy interface.
+The [evaluator](../src/worth_reaching/evaluation/deletion.py) supplies intermediate instructions only on the first decision. A separate unmodified replay verifies that this injection preserves execution. Existing training and checkpoint schemas remain available.

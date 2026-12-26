@@ -159,6 +159,21 @@ def _key_chain(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
+def _deletion(args: argparse.Namespace) -> dict:
+    from worth_reaching.adapters import adapter
+    from worth_reaching.evaluation.deletion import run
+
+    return run(
+        args.source,
+        args.out,
+        adapter(args.env),
+        repeats=args.eval_repeats,
+        workers=args.eval_workers,
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        all_spans=args.all_spans,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="wr",
@@ -378,7 +393,31 @@ def main() -> None:
     key_chain.set_defaults(run=_key_chain, extra="ogbench")
     from worth_reaching.adapters import ADAPTERS
 
-    for command in (executor, scene_regions, scene_options, route_executor, key_chain):
+    deletion = commands.add_parser(
+        "route-deletion",
+        help="Replay frozen first routes and deletions on development starts",
+    )
+    deletion.add_argument(
+        "--source", type=Path, required=True, help="Finished key-chain run"
+    )
+    deletion.add_argument("--out", type=Path, required=True)
+    deletion.add_argument("--task", type=int, choices=TASKS, action="append")
+    deletion.add_argument("--eval-repeats", type=int, default=1)
+    deletion.add_argument("--eval-workers", type=int, default=1)
+    deletion.add_argument(
+        "--all-spans",
+        action="store_true",
+        help="Also delete contiguous multi-point spans",
+    )
+    deletion.set_defaults(run=_deletion, extra="ogbench")
+    for command in (
+        deletion,
+        executor,
+        scene_regions,
+        scene_options,
+        route_executor,
+        key_chain,
+    ):
         command.add_argument(
             "--env",
             choices=sorted(ADAPTERS),

@@ -46,14 +46,18 @@ class KeyChainPlanner:
         key: int,
         limit: int,
         *,
+        initial_points: tuple[np.ndarray, ...] | None = None,
         samples: int = 32,
         replan: int | None = 16,
     ):
         """`encode` maps one observation to its abstract latent; `same` is the `Same`
-        network with its learned durations; `route` and `tracker` follow a chain."""
+        network with its learned durations; `route` and `tracker` follow a chain.
+        Supply initial_points only to override the first instruction. An empty
+        tuple pursues the goal until the regular planner triggers again."""
         self.models, self.encode, self.same = models, encode, same
         self.route, self.tracker = route, tracker
         self.key, self.limit, self.samples, self.replan = key, limit, samples, replan
+        self.initial_points = initial_points
         self.step = 0
         self.history: list[np.ndarray] = []
         self.chain: list[np.ndarray] = []
@@ -80,6 +84,30 @@ class KeyChainPlanner:
 
     def _decide(self, state: np.ndarray, trigger: str) -> None:
         self.log.triggers[trigger] = self.log.triggers.get(trigger, 0) + 1
+        if trigger == "start" and self.initial_points is not None:
+            selected = Route(self.goal, self.initial_points)
+            self.log.decisions.append(
+                dict(
+                    step=0,
+                    trigger=trigger,
+                    supplied=True,
+                    points=len(self.initial_points),
+                    direct=not self.initial_points,
+                )
+            )
+        else:
+            selected = self._select(state, trigger)
+        self.chain = list(selected.targets)
+        self.anchor = state
+        self.follower = RouteFollower(
+            self.route,
+            self.tracker,
+            self.chain[:CHAIN],
+            stream_seed(self.key, self.step, 2),
+            replan=self.replan,
+        )
+
+    def _select(self, state: np.ndarray, trigger: str) -> Route[np.ndarray]:
         sampled = self.models.propose(
             self.history,
             state,
@@ -94,15 +122,6 @@ class KeyChainPlanner:
             self.history, state, self.goal, candidates, remaining
         )
         best = int(np.argmax(values))
-        self.chain = list(chains[best].targets)
-        self.anchor = state
-        self.follower = RouteFollower(
-            self.route,
-            self.tracker,
-            self.chain[:CHAIN],
-            stream_seed(self.key, self.step, 2),
-            replan=self.replan,
-        )
         self.log.decisions.append(
             {
                 "step": self.step,
@@ -114,6 +133,18 @@ class KeyChainPlanner:
                 "mean_points": float(np.mean([len(c) for c in candidates])),
             }
         )
+        return chains[best]
+
+    def propose_first(
+        self, observation: np.ndarray, goal: np.ndarray
+    ) -> Route[np.ndarray]:
+        """Freeze the original first decision without stepping the executor."""
+        if self.history or self.step or self.initial_points is not None:
+            raise ValueError("expected a fresh planner without supplied instructions")
+        self.goal = self.encode(goal)
+        state = self.encode(observation)
+        self.history.append(state)
+        return self._select(state, "start")
 
     def _trigger(self, state: np.ndarray) -> str | None:
         if self.anchor is None:

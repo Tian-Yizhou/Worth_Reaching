@@ -79,13 +79,14 @@ class RouteFollower:
     ):
         self.executor, self.tracker, self.route = executor, tracker, list(route)
         self.seed, self.replan = seed, replan
-        self.step = self.since = 0
+        self.step = self.since = self.plan_calls = 0
         self.keys = self.offsets = None
 
     def __call__(self, state: np.ndarray, _latent=None) -> np.ndarray:
         if self.keys is None or self.since >= min(
             self.replan or self.offsets[-1], self.offsets[-1]
         ):
+            self.plan_calls += 1
             keys, offsets = self.executor.plans(
                 state, self.route, stream_seed(self.seed, self.step)
             )

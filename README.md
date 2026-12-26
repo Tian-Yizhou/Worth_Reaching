@@ -9,7 +9,7 @@ We study a specific intervention. Give a frozen executor an ordered route, then 
 | Stage | Question | Current status |
 | --- | --- | --- |
 | 1. Representation | Can JEPA expose useful changes in play? | Predictive encoders and change candidates exist. The role of success supervision remains open. |
-| 2. Contribution | Does removing a proposed subgoal hurt success? | The route and deletion interface is available. Paired rollout evaluation comes next. |
+| 2. Contribution | Does removing a proposed subgoal hurt success? | [Paired route deletion](docs/experiments.md#paired-route-deletion) is available on development resets. |
 | 3. Planning | Which ordered subset should we pursue now? | Existing reachability and option planners provide comparisons. A contribution-based planner is planned. |
 | 4. Transfer | Does the same planner help other policies? | GCIVL infrastructure exists. HIQL integration is planned. |
 
@@ -22,12 +22,12 @@ Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/inst
 ```bash
 uv sync --locked --group dev --extra training-cpu --extra ogbench
 uv run --no-sync wr --help
-uv run --no-sync pytest tests/integration/test_route.py tests/integration/test_key_chain.py
+uv run --no-sync pytest tests/integration/test_route.py tests/integration/test_key_chain.py tests/integration/test_deletion.py
 ```
 
 ## What runs today
 
-The [Scene and Cube Double recipes](docs/experiments.md) train a goal-conditioned executor, learn latent regions, then evaluate options or chains of key changes. The `key-chain` reference extracts record increases in estimated reachability. That rule supplies a hypothesis about useful changes. It has yet to pass the deletion test.
+The [Scene and Cube Double recipes](docs/experiments.md) train a goal-conditioned executor, learn latent regions, then evaluate options or chains of key changes. The `key-chain` reference extracts record increases in estimated reachability. That rule supplies a hypothesis about useful changes. Use `wr route-deletion` to measure the effect of supplying each instruction.
 
 ```python
 from worth_reaching.planning.route import Route

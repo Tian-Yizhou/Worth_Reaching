@@ -1,6 +1,6 @@
 # Running reference experiments
 
-These commands reproduce the existing baselines. The [paired deletion experiment](../PLAN.md) is planned. Use a fresh output directory for each run and keep previous evaluation splits frozen.
+These commands reproduce the existing baselines. See [paired route deletion](#paired-route-deletion) for the frozen intervention experiment. Use a fresh output directory for each run and keep previous evaluation splits frozen.
 
 Use Python 3.12 or newer and run from the repository root. Install the project with the `ogbench` extra and a training extra. The code covers OGBench Scene and Cube Double; other tasks were removed on 2026-12-24 and remain in Git history. [Project setup](../README.md#setup)
 
@@ -265,3 +265,28 @@ uv run --no-sync wr scene-options --regions $run/regions $method --trained $run/
   --realize-route $run/route $tasks --eval-repeats 20 --eval-workers 16 \
   --arms offline/fast_floor_route@0.001 --out $run/route-dev
 ```
+
+## Paired route deletion
+
+Use a completed key-chain run and the files referenced by its manifest. This CPU evaluation requires no demonstration reload or training. Run from the repository root. Choose a fresh output directory.
+
+```bash
+uv run --no-sync wr route-deletion --env scene \
+  --source results/key-chain-v3/scene-7 --out results/deletion-scene-7 \
+  --eval-repeats 2 --eval-workers 10
+```
+
+Use `--env cube-double` with the matching source. Repeat `--task` to select individual official tasks. The default is all five. Only development seeds are available. The frozen weights determine the model version. In particular, v3 weights retain the full-budget value saturation discovered before the training fix.
+
+The evaluator samples one first route and saves it before measuring outcomes. Each arm starts with a fresh policy, the same observation and goal, identical primitive-action budget and the original policy random streams. Only the first instruction changes. Later replanning follows the original rule and may occur at different times.
+
+- **full** injects the saved intermediates. **replay** independently runs the unmodified planner. If the actions, observations, step count or terminal outcome differ, the run fails.
+- **direct** supplies only the final goal on the first decision. Later replanning is still allowed. This measures the effect of the initial instruction. Always pursuing the goal is a separate baseline.
+- **drop-i-j** removes the half-open interval [i, j). All singleton deletions are run. Use `--all-spans` to include adjacent groups. Deleting the whole sequence reuses direct. With zero intermediates the direct and full arms are identical by construction.
+- The executor accepts eight targets including the terminal goal. Routes beyond that capacity are recorded as exclusions before rollout. This prevents dropping a target from changing which earlier points fit. Interpret all metrics conditional on eligibility.
+
+`manifest.json` identifies checkpoints, the source run and reset roster. Each `task-<task>-<seed>.json` records the original ordered targets, span indices, pre-outcome predictions, action and observation digest, step counts, termination, decisions, switches and model calls. A route call counts a keyframe generation, a planner call counts a proposal and scoring round. The initial shared proposal and diagnostic scores are separate from rollout calls. Use the completed `summary.json` to distinguish finished runs from partial records.
+
+The paired effect is full success minus success after deletion. `uniform_loss` averages that difference over every singleton in each nonempty route. The ranking comparisons require at least two points. They measure the extra success lost by deleting the highest-ranked point compared with uniform deletion. Positive means the ranking identified a more useful instruction. Ties are averaged. Scores are consecutive differences in predicted goal reachability (`reach_gain`), full minus deleted chain value (`value_loss`), and the first and last positions. Longer spans are grouped by width.
+
+Average eligible starts within each task, then average eligible tasks equally. The summary reports denominators and a paired 2,000-resample bootstrap interval within tasks when all contributing tasks have at least two starts. Tiny pilots cannot establish a ranking even when this interval collapses. Report each training seed separately. The interaction totals include the replay control.

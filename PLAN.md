@@ -12,7 +12,7 @@ Reuse the predictive encoder and learned change detector. Record ordered candida
 
 ## 2. Measure the effect of deleting instructions
 
-Implement a paired evaluation at the first decision on development resets. Start with one frozen planner and executor. Save the proposed route before looking at outcomes. Reuse it for each arm.
+Run the [paired evaluation](docs/experiments.md#paired-route-deletion) at the first decision on development resets. Start with one frozen planner and executor. Save the proposed route before looking at outcomes. Reuse it for each arm.
 
 | Arm | Question |
 | --- | --- |
