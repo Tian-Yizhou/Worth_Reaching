@@ -1,6 +1,7 @@
 import json
 import os
-import subprocess
+import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -58,17 +59,16 @@ def test_lightning_batch_padding_preserves_the_sampled_global_batch():
     assert mask.tolist() == [True, True, True, True, True, False]
 
 
-def test_devices_reports_lightning_by_default(tmp_path):
+def test_devices_reports_lightning_by_default(tmp_path, monkeypatch, capsys):
+    from worth_reaching import cli
+
     pytest.importorskip("lightning")
     config = tmp_path / "cpu.toml"
     config.write_text('[compute]\nplatform = "cpu"\n', encoding="utf-8")
-    report = subprocess.run(
-        ["wr", "--compute-config", config, "devices"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    result = json.loads(report.stdout)
+    monkeypatch.setattr(sys, "argv", ["wr", "--compute-config", str(config), "devices"])
+    with patch.dict(os.environ):
+        cli.main()
+    result = json.loads(capsys.readouterr().out)
     assert result["framework"] == "pytorch-lightning"
     assert result["backend"] == "cpu"
     assert result["device_count"] == 1

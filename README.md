@@ -22,7 +22,8 @@ Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/inst
 ```bash
 uv sync --locked --group dev --extra training-cpu --extra ogbench
 uv run --no-sync wr --help
-uv run --no-sync pytest tests/integration/test_route.py tests/integration/test_key_chain.py tests/integration/test_deletion.py tests/integration/test_trajectory_jepa.py
+uv run --no-sync pytest
+uv run --no-sync pytest -m slow
 ```
 
 ## What runs today

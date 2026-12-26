@@ -47,88 +47,13 @@ def test_outcomes_label_whether_the_success_test_held_within_the_budget():
         assert label == expected
 
 
-def test_predictive_encoder_weighs_the_decisive_feature_more_than_reconstruction(
+def test_prediction_and_invariance_each_reduce_sensitivity_to_irrelevant_motion(
     tmp_path,
 ):
     np = pytest.importorskip("numpy")
     pytest.importorskip("torch")
     from worth_reaching.models.continuous_completion import (
         LEGACY_RECIPE,
-        CompletionConfig,
-        fit,
-        label_outcomes,
-    )
-
-    archive = _archive(np)
-    mean = archive.observations.mean(0)
-    scale = archive.observations.std(0) + 1e-3
-    shape = dict(history=2, queries=4, max_horizon=40)
-    windows = archive.sample_windows(np.random.default_rng(1), 2000, **shape)
-    heldout = archive.sample_windows(np.random.default_rng(2), 32, **shape)
-    rng = np.random.default_rng(5)
-    states = archive.observations[rng.choice(len(archive.observations), 2000)]
-    others = archive.observations[rng.choice(len(archive.observations), 2000)]
-    arm, decisive = states.copy(), states.copy()
-    arm[:, 1:], decisive[:, 0] = others[:, 1:], others[:, 0]
-    ratios = {}
-    for representation in ("reconstruction", "predictive"):
-        config = CompletionConfig(
-            windows=2000,
-            batch_size=128,
-            width=64,
-            latent_size=8,
-            codec_updates=800,
-            predictor_updates=5,
-            flow_updates=5,
-            representation=representation,
-            outcome_pairs=5000,
-            **shape,
-        )
-        outcomes = (
-            label_outcomes(
-                archive,
-                _reached(np),
-                config.outcome_pairs,
-                max_budget=40,
-                rng=np.random.default_rng(3),
-            )
-            if representation == "predictive"
-            else None
-        )
-        model = fit(
-            windows,
-            heldout,
-            mean,
-            scale,
-            config,
-            tmp_path / representation,
-            outcomes=outcomes,
-        )
-        z = model.encode_observations(states)
-        swap = [
-            np.linalg.norm(z - model.encode_observations(changed), axis=1).mean()
-            for changed in (arm, decisive)
-        ]
-        ratios[representation] = swap[0] / swap[1]
-        assert np.isfinite(
-            model.validate(heldout, compare_xy=False)["latent_prediction_mse"]
-        )
-    assert ratios["predictive"] < 0.75 * ratios["reconstruction"]
-    with pytest.raises(ValueError, match="predictive encoder needs outcomes"):
-        fit(windows, heldout, mean, scale, config, tmp_path / "missing")
-    with pytest.raises(ValueError):
-        CompletionConfig(representation="pixels")
-    assert set(LEGACY_RECIPE) <= {
-        name for name in CompletionConfig.__dataclass_fields__
-    }
-
-
-def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
-    tmp_path,
-):
-    np = pytest.importorskip("numpy")
-    pytest.importorskip("torch")
-    from worth_reaching.models.continuous_completion import (
         CompletionConfig,
         fit,
         label_equivalents,
@@ -158,16 +83,16 @@ def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
     arm, decisive = states.copy(), states.copy()
     arm[:, 1:], decisive[:, 0] = others[:, 1:], others[:, 0]
     ratios = {}
-    for weight in (0.0, 10.0):
+    for mode, weight in (("reconstruction", 0), ("predictive", 0), ("predictive", 10)):
         config = CompletionConfig(
             windows=2000,
             batch_size=128,
             width=64,
             latent_size=8,
-            codec_updates=800,
+            codec_updates=160,
             predictor_updates=5,
             flow_updates=5,
-            representation="predictive",
+            representation=mode,
             outcome_pairs=5000,
             invariance_weight=weight,
             **shape,
@@ -178,8 +103,8 @@ def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
             mean,
             scale,
             config,
-            tmp_path / str(weight),
-            outcomes=outcomes,
+            tmp_path / f"{mode}-{weight}",
+            outcomes=outcomes if mode == "predictive" else None,
             equivalents=(first, second) if weight else None,
         )
         z = model.encode_observations(states)
@@ -187,11 +112,17 @@ def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
             np.linalg.norm(z - model.encode_observations(changed), axis=1).mean()
             for changed in (arm, decisive)
         ]
-        ratios[weight] = swap[0] / swap[1]
+        ratios[mode, weight] = swap[0] / swap[1]
+        assert np.isfinite(
+            model.validate(heldout, compare_xy=False)["latent_prediction_mse"]
+        )
+        if mode == "reconstruction":
+            continue
         # The outcome head is kept, and gives a probability.
         chance = model.arrival(z[:4], z[0], 1.0)
         assert ((0 <= chance) & (chance <= 1)).all() and chance[0] > 0.5
-    assert ratios[10.0] < 0.75 * ratios[0.0]
+    assert ratios["predictive", 0] < 0.75 * ratios["reconstruction", 0]
+    assert ratios["predictive", 10] < 0.75 * ratios["predictive", 0]
     with pytest.raises(ValueError, match="invariance term needs"):
         fit(
             windows,
@@ -202,6 +133,13 @@ def test_invariance_pulls_together_states_the_success_test_cannot_tell_apart(
             tmp_path / "missing",
             outcomes=outcomes,
         )
+    with pytest.raises(ValueError, match="predictive encoder needs outcomes"):
+        fit(windows, heldout, mean, scale, config, tmp_path / "missing")
+    with pytest.raises(ValueError):
+        CompletionConfig(representation="pixels")
+    assert set(LEGACY_RECIPE) <= {
+        name for name in CompletionConfig.__dataclass_fields__
+    }
 
 
 def test_equivalent_pairs_across_episodes_cover_what_never_changes_within_one():

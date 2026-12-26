@@ -55,4 +55,4 @@ select = ["E4", "E7", "E9", "F", "I"]
 testpaths = ["tests"]
 # The default run skips end-to-end tests marked slow; `pytest -m slow` runs only them.
 addopts = "-m 'not slow'"
-markers = ["slow: end-to-end runs that take minutes; run with -m slow before a PR"]
+markers = ["slow: train and replay trajectory JEPA in OGBench"]

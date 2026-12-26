@@ -26,10 +26,10 @@ From the repository root, install the CPU dependencies used by CI and run the re
 uv sync --locked --group dev --extra training-cpu --extra ogbench
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check src tests
-uv run --no-sync pytest -n 16
+uv run --no-sync pytest -o addopts=
 ```
 
-The default run skips the end-to-end tests marked `slow`. Run them with `uv run --no-sync pytest -m slow -n 20` before a PR; on the server they take about 15 minutes with 20 workers. Tests hide the GPUs unless the shell sets `CUDA_VISIBLE_DEVICES`.
+The command above runs both tiers in one process, as in CI. Use `uv run --no-sync pytest` for fast checks and `uv run --no-sync pytest -m slow` for the two trajectory CLI checks alone. Each trains on a generated archive and replays a saved model on one paired OGBench reset. No dataset download is needed. Tests default to hidden GPUs and one OpenMP thread.
 
 ## Run artifacts
 
