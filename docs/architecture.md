@@ -2,7 +2,19 @@
 
 [Research plan](../PLAN.md) · [Environment boundary](experiment_env.md) · [Reference networks](model_architecture.md)
 
-## Question and estimand
+## Trajectory completion
+
+[Training and replay](experiments.md#train-and-evaluate-trajectory-jepa) · [Model](../src/worth_reaching/models/trajectory_jepa.py) · [Controller](../src/worth_reaching/planning/trajectory_jepa.py)
+
+For context X = (history, current state, goal, remaining budget), write the partial plan as L, gap, R. Generate fills U from q(U | X, L, R). Compare V(X, L + U + R) across whole ordered alternatives, with + denoting concatenation. Setting L and R to empty gives initial planning. At a later decision the same operation can preserve a suffix, or leave all future targets open. No one-step reachability labels, graph enumeration or products of edge scores are needed.
+
+1. **Play and context.** Encode unsegmented observations with the frozen predictive encoder. Use learned Same settlements as possible changes, with no running-maximum filter. Sample a current row with a full action limit left in the archive and choose a later candidate as hindsight goal. Fall back to the window endpoint if necessary. Up to four evenly spaced past state/action pairs include the episode start and latest transition. This bounded context can miss short events.
+2. **Outcome.** Draw a budget independently, uniformly from one to the action limit. Replace a quarter of sampled goals with random archive candidates. Label each window by the terminal predicate anywhere in the next budgeted actions, including the last. An independent bidirectional Transformer reads the complete ordered candidate sequence and context. Train its single logit with binary cross entropy. Preserve identical middle tokens under goal replacement and avoid first-hit truncation in this model. A route records future changes in observed play, so this score estimates an association. It does not establish what a frozen robot would do under an intervention.
+3. **Masked prediction.** Use successful hindsight windows for the generator. Omit changes at and after the first hit. Mask a contiguous span or the entire middle. Right-align the visible suffix and left-align the prefix for length prediction so padding cannot reveal the missing length. Train with categorical length loss, squared error on hidden frozen embeddings and flow matching from Gaussian noise centered on the detached prediction to the observed targets. Only the flow loss sees interpolated targets.
+4. **Guidance.** During the second half of training, in half the proposal examples, score the observed fill, empty gap and two order-preserving random subsets jointly with the visible anchors. Distill the top fill and its length. The other examples retain the demonstration targets. Never assign synthetic edits the demonstration outcome. The critic has separate parameters, clipping and sampling streams.
+5. **Planning.** Cover every feasible length including zero and allocate additional nonempty draws by the learned length distribution. Integrate the conditional flow for eight steps, clamping visible anchors. Score the entire route once per candidate. The supplied executor fits seven intermediates and the terminal target. On reaching the first point or settling in a changed state, compare unrestricted planning with filling before the remaining suffix. The frozen executor generates keyframes and the tracker emits primitive actions. The goal-only control has no intermediate instructions or high-level switches.
+
+## Secondary measurement
 
 Let h be public observation and action history, g the terminal goal, B the remaining primitive actions and C an ordered tuple of intermediate targets. Fix executor π, the goal conversion procedure and a continuation policy ρ, including interruption and replanning. Define J as the probability that the task succeeds within B actions under that instruction.
 
@@ -65,4 +77,4 @@ The current chain model uses a fixed slot tensor and a normalized budget. Its ad
 
 ## Reference experiment boundary
 
-The [evaluator](../src/worth_reaching/evaluation/deletion.py) supplies intermediate instructions only on the first decision. A separate unmodified replay verifies that this injection preserves execution. Existing training and checkpoint schemas remain available.
+The [evaluator](../src/worth_reaching/evaluation/deletion.py) supplies intermediate instructions only on the first decision. A separate unmodified replay verifies that this injection preserves execution. Existing training and checkpoint schemas remain available. The trajectory model uses its own offline value training and does not consume deletion outcomes.

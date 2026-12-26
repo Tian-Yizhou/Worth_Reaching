@@ -174,6 +174,27 @@ def _deletion(args: argparse.Namespace) -> dict:
     )
 
 
+def _trajectory(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.trajectory_jepa import run
+
+    return run(
+        args.source,
+        args.out,
+        _task(args),
+        episodes=args.episodes,
+        windows=args.windows,
+        updates=args.updates,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        guided=not args.imitation_only,
+        offset=args.eval_offset,
+        draws=args.draws,
+        repeats=args.eval_repeats,
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        reuse=args.reuse,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="wr",
@@ -410,7 +431,40 @@ def main() -> None:
         help="Also delete contiguous multi-point spans",
     )
     deletion.set_defaults(run=_deletion, extra="ogbench")
+    trajectory = commands.add_parser(
+        "trajectory-jepa",
+        help="Learn masked latent routes and score whole plans from play",
+    )
+    trajectory.add_argument(
+        "--source", type=Path, required=True, help="Frozen offline/ and route/ runs"
+    )
+    trajectory.add_argument("--out", type=Path, required=True)
+    trajectory.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    trajectory.add_argument("--task", type=int, choices=TASKS, action="append")
+    trajectory.add_argument(
+        "--reuse", type=Path, help="Load a fitted trajectory model for evaluation"
+    )
+    trajectory.add_argument(
+        "--imitation-only",
+        action="store_true",
+        help="Disable value-guided training of the proposal",
+    )
+    for name, default in [
+        ("episodes", 32),
+        ("windows", 8192),
+        ("updates", 500),
+        ("batch-size", 64),
+        ("draws", 2),
+        ("eval-repeats", 0),
+        ("eval-offset", 0),
+        ("seed", 7),
+    ]:
+        trajectory.add_argument("--" + name, type=int, default=default)
+    trajectory.set_defaults(run=_trajectory, extra="ogbench")
     for command in (
+        trajectory,
         deletion,
         executor,
         scene_regions,

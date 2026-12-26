@@ -1,6 +1,6 @@
 # Research plan
 
-**Hypothesis.** An ordered subset of intermediate goals inferred from play improves terminal success over direct execution and matched alternatives across tasks and executors. All four stages below test parts of this hypothesis. The immediate milestone is the measurement in stage 2.
+**Hypothesis.** An ordered subset of intermediate goals inferred from play improves terminal success over direct execution and matched alternatives across tasks and executors. All four stages below test parts of this hypothesis. The main experiment is [goal-conditioned masked trajectory completion](docs/experiments.md#train-and-evaluate-trajectory-jepa). Execution determines whether predicted alternatives help.
 
 [Architecture](docs/architecture.md) · [Reference experiments](docs/experiments.md) · [Historical evidence](docs/latent-subgoal-research.md)
 
@@ -10,22 +10,13 @@ Reuse the predictive encoder and learned change detector. Record ordered candida
 
 **Decision.** Attribute gains to JEPA only if the matched ablation supports that claim. Candidate coverage and reconstruction accuracy alone cannot establish usefulness. Revisit candidate generation if no sampled route helps even under evaluation-only selection with independent repeats.
 
-## 2. Measure the effect of deleting instructions
+## 2. Discover useful changes by completing a plan
 
-Run the [paired evaluation](docs/experiments.md#paired-route-deletion) at the first decision on development resets. Start with one frozen planner and executor. Save the proposed route before looking at outcomes. Reuse it for each arm.
+Train on unsegmented play. Condition a bidirectional predictor on past observations and actions, current latent state, visible future instructions, final goal and remaining budget. Predict both the gap length and missing representations. Sample alternatives and teach the proposal to favor fills that score well as part of the complete route. Include a zero-length gap. A valuable detour can be longer than a distracting route.
 
-| Arm | Question |
-| --- | --- |
-| Full route vs direct | Does any explicit guidance help? |
-| Full route vs each single deletion | Which supplied instruction affects success? |
-| Predicted most useful deletion vs uniform deletion | Does the estimator rank instructions at the same retained length? |
-| Contiguous deletions | Can adjacent instructions substitute for one another? |
+**First implementation.** The [model](src/worth_reaching/models/trajectory_jepa.py) uses frozen encoder targets, a length head, masked regression, a conditional flow and an independent whole-route critic. The guidance step compares alternative subsequences of the observed gap. These edits provide a restricted set of on-data targets. The flow can propose new latents at deployment.
 
-Version the records and save checkpoint IDs, original target order, span, start, goal identity, budget, streams, termination, first success, steps, calls and switches. Include every start in full vs direct. Report empty routes and singletons separately. Ranking requires at least two choices. Use the same eligibility rule for every compared estimator.
-
-**First acceptance test.** Reproduce a paired episode through the public runner with an unchanged goal and budget. A no-op replay must match under deterministic execution. Verify final-action success, isolation of the evaluator and identical actions for an executor that ignores intermediates. Then run a small Scene and Cube pilot. No new training is needed for this test.
-
-**Next experiment.** Fit an offline proxy using masked routes and held-out action prediction on disjoint training episodes. Compare against reachability and position controls. High predictability of play is a possible failure. Reject the proxy if removing its preferred points fails to hurt more than matched random removal. Report uncertain or conflicting results as such. Keep any learner trained on intervention outcomes in a separate online arm.
+**Decision.** Compare prediction errors under history, suffix and goal swaps. Check the critic on held-out episodes and compare guided training to imitation with matched critic weights. Require execution evidence before concluding that the model ignores play. Retain [paired deletion](docs/experiments.md#paired-route-deletion) as a diagnostic for the reference planner. Treat any extra environment supervision as a separate experiment.
 
 ## 3. Plan over variable-length routes
 

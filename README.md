@@ -1,16 +1,16 @@
 # Worth Reaching
 
-Which intermediate goals from unsegmented play help an agent finish a task within its action budget?
+**How can a world model learn task-relevant changes from unstructured play and complete the intervening trajectory most likely to achieve a goal, given the history, current state and partial future plan?**
 
-We study a specific intervention. Give a frozen executor an ordered route, then remove one instruction and replay from the same start. The difference in terminal success measures how much that instruction helped this executor. A robot may still visit the omitted state on its own.
+At B after A, the planner may know that D and E must precede F. It fills the gap before D with zero or more latent targets. A single network scores each complete alternative conditioned on the history and remaining actions. Changing the intended suffix can change which route is worth taking.
 
 ## Research direction
 
 | Stage | Question | Current status |
 | --- | --- | --- |
 | 1. Representation | Can JEPA expose useful changes in play? | Predictive encoders and change candidates exist. The role of success supervision remains open. |
-| 2. Contribution | Does removing a proposed subgoal hurt success? | [Paired route deletion](docs/experiments.md#paired-route-deletion) is available on development resets. |
-| 3. Planning | Which ordered subset should we pursue now? | Existing reachability and option planners provide comparisons. A contribution-based planner is planned. |
+| 2. Contribution | What belongs in a missing part of the plan? | [Masked latent prediction and value-guided completion](docs/architecture.md#trajectory-completion) are implemented. Offline scores need validation against execution. |
+| 3. Planning | Which ordered subset should we pursue now? | The planner compares direct pursuit, generated routes and repairs preserving the old suffix. |
 | 4. Transfer | Does the same planner help other policies? | GCIVL infrastructure exists. HIQL integration is planned. |
 
 [Milestones and decision criteria](PLAN.md) · [Architecture and estimand](docs/architecture.md) · [Environments](docs/experiment_env.md) · [Reproduction guide](docs/experiments.md)
@@ -22,20 +22,26 @@ Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/inst
 ```bash
 uv sync --locked --group dev --extra training-cpu --extra ogbench
 uv run --no-sync wr --help
-uv run --no-sync pytest tests/integration/test_route.py tests/integration/test_key_chain.py tests/integration/test_deletion.py
+uv run --no-sync pytest tests/integration/test_route.py tests/integration/test_key_chain.py tests/integration/test_deletion.py tests/integration/test_trajectory_jepa.py
 ```
 
 ## What runs today
 
-The [Scene and Cube Double recipes](docs/experiments.md) train a goal-conditioned executor, learn latent regions, then evaluate options or chains of key changes. The `key-chain` reference extracts record increases in estimated reachability. That rule supplies a hypothesis about useful changes. Use `wr route-deletion` to measure the effect of supplying each instruction.
+Run [trajectory JEPA](docs/experiments.md#train-and-evaluate-trajectory-jepa) with a frozen encoder and route executor. The model accepts latent states, public actions and the remaining fraction of the task budget.
 
 ```python
-from worth_reaching.planning.route import Route
+from pathlib import Path
+from worth_reaching.models.trajectory_jepa import TrajectoryJEPA
 
-route = Route(goal="finish", intermediates=("a", "b", "c"))
-assert route.without(1, 2).targets == ("a", "c", "finish")
-assert route.without(0, 3).targets == ("finish",)
+model = TrajectoryJEPA.load(Path("results/trajectory-scene/trajectory.pt"))
+# A, B, C1, C2, D, E and F are encoded observations from the same encoder.
+history = [(A, action_at_A)]
+plan = model.plan(history, B, F, 0.8, suffix=(D, E), seed=7)
+targets = plan.best.targets
+scores = model.score(history, B, F, 0.8, [(C1, D, E), (C2, D, E), (D, E), ()])
 ```
+
+An empty gap preserves D and E. An empty route pursues F directly. The [key-chain and option baselines](docs/experiments.md) remain available. [Route deletion](docs/experiments.md#paired-route-deletion) measures the effect of explicitly supplying an instruction in the key-chain baseline.
 
 ## Earlier evidence
 

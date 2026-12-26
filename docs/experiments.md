@@ -290,3 +290,28 @@ The evaluator samples one first route and saves it before measuring outcomes. Ea
 The paired effect is full success minus success after deletion. `uniform_loss` averages that difference over every singleton in each nonempty route. The ranking comparisons require at least two points. They measure the extra success lost by deleting the highest-ranked point compared with uniform deletion. Positive means the ranking identified a more useful instruction. Ties are averaged. Scores are consecutive differences in predicted goal reachability (`reach_gain`), full minus deleted chain value (`value_loss`), and the first and last positions. Longer spans are grouped by width.
 
 Average eligible starts within each task, then average eligible tasks equally. The summary reports denominators and a paired 2,000-resample bootstrap interval within tasks when all contributing tasks have at least two starts. Tiny pilots cannot establish a ranking even when this interval collapses. Report each training seed separately. The interaction totals include the replay control.
+
+## Train and evaluate trajectory JEPA
+
+Use a source directory containing the matching [abstract world model](#plan-with-two-modules) in `offline/` and [route executor](#follow-the-chosen-subgoals-whole-route) in `route/`. Keep the referenced region, abstract model and tracker files in place. The raw train and validation archives are required for training. A saved model can be replayed with its frozen sources and no archive reload.
+
+```bash
+uv run --no-sync wr trajectory-jepa --env scene \
+  --source results/reach-abstract/scene-7 --out results/trajectory-scene \
+  --episodes 32 --windows 8192 --updates 500 --batch-size 64 \
+  --eval-offset 60 --eval-repeats 1
+```
+
+Use `--env cube-double` with the matching source and a fresh output directory. The example trains only the new modules on the first 32 play episodes. The frozen encoder, change detector and executor already used the larger archive and terminal supervision. Masks and losses are described in the [architecture](architecture.md#trajectory-completion). Development episodes never supply training labels.
+
+- `--imitation-only` leaves the whole-route scorer in place and disables its guidance of the proposal during training. Match the model seed, windows, budget, draws, source checkpoints and resets in this comparison. Keep the two outputs separate.
+- `--draws 2` uses one candidate at every length and an additional draw per nonempty length of capacity, allocated by the length model. Each decision can propose a second pool with the previous suffix fixed.
+- `--eval-repeats 0` (default) trains only. Positive counts run the same development resets under goal-only and planned execution. Use `--task` for individual tasks. `--eval-offset` skips that many seeds from the beginning of the development split.
+- The run writes `trajectory.pt`, `manifest.json`, `summary.json` and one record per evaluated task and reset. Offline Brier error measures agreement with play outcomes. Shuffling the routes across windows is a diagnostic. Masked MSE compares prediction against normalized latent targets. Report closed-loop terminal success separately.
+- Use `--reuse` to evaluate a trained model on additional starts. Use the original source directory. Only the new evaluation records are stored in the second directory.
+
+```bash
+uv run --no-sync wr trajectory-jepa --env scene \
+  --source results/reach-abstract/scene-7 --reuse results/trajectory-scene \
+  --out results/trajectory-scene-extra --eval-offset 61 --eval-repeats 1
+```
