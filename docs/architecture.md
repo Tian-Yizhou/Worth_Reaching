@@ -30,7 +30,7 @@ The two route Transformers solve different problems. The predictor needs access 
 | Suffix repair and switching | Reconsider plans after public observations change | Compare initial instructions under a common continuation first. Replanning, a second pool of candidates and a different number of controller restarts can each change outcomes. |
 | Route executor and tracker | A fixed mapping from an ordered instruction and current observations to actions | This executor samples 16 keyframes spaced eight actions apart, refreshes every 16 actions and tracks the next keyframe. It trained on evenly spaced targets. Check whether it responds to sparse or generated instructions before changing the planner. Keep these internals behind the executor interface. |
 
-**Two execution checks come first.** Freeze the candidate pool per development start. Compare the top-ranked route to direct and matched random choices with the same budget, controller and continuation. Separately, measure whether any candidates help under independent selection and evaluation repeats. Include an equal-length content swap and a reversal of the same targets. A changed score measures sensitivity. Only paired rollouts can say whether the ordering helped. Report the goal-only policy without switches separately.
+**[Two execution checks](experiments.md#test-route-ranking-and-candidate-coverage) come first.** Freeze the candidate pool per development start. Compare the top-ranked route to direct and matched random choices with the same budget, controller and continuation. Separately, measure whether any candidates help under independent selection and evaluation repeats. Include an equal-length content swap and a reversal of the same targets. A changed score measures sensitivity. Only paired rollouts can say whether the ordering helped. Report the goal-only policy without switches separately.
 
 ## Secondary measurement
 
@@ -95,4 +95,6 @@ The current chain model uses a fixed slot tensor and a normalized budget. Its ad
 
 ## Reference experiment boundary
 
-The [evaluator](../src/worth_reaching/evaluation/deletion.py) supplies intermediate instructions only on the first decision. A separate unmodified replay verifies that this injection preserves execution. Existing training and checkpoint schemas remain available. The trajectory model uses its own offline value training and does not consume deletion outcomes.
+The [ranking evaluator](../src/worth_reaching/evaluation/ranking.py) freezes every first instruction for a full episode. Direct pursuit therefore has the same continuation rule as all other candidates. Only the keyframe generator receives updated state during planning within an episode. The tracker observes the state on each action. Separate controller draws for screening and evaluation share only the public reset and frozen candidates.
+
+The [deletion evaluator](../src/worth_reaching/evaluation/deletion.py) supplies intermediate instructions only on the first decision. A separate unmodified replay verifies that this injection preserves execution. Existing training and checkpoint schemas remain available. The trajectory model uses its own offline value training and does not consume deletion outcomes.

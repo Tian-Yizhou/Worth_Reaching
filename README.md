@@ -9,7 +9,7 @@ At B after A, the planner may know that D and E must precede F. It fills the gap
 | Stage | Question | Current status |
 | --- | --- | --- |
 | 1. Representation | Can JEPA expose useful changes in play? | Predictive encoders and change candidates exist. The role of success supervision remains open. |
-| 2. Contribution | What belongs in a missing part of the plan? | [Masked latent prediction and value-guided completion](docs/architecture.md#trajectory-completion) are implemented. Offline scores need validation against execution. |
+| 2. Contribution | What belongs in a missing part of the plan? | [Masked latent prediction and value-guided completion](docs/architecture.md#trajectory-completion) are implemented. The [paired ranking check](docs/experiments.md#test-route-ranking-and-candidate-coverage) tests these scores against execution. |
 | 3. Planning | Which ordered subset should we pursue now? | The planner compares direct pursuit, generated routes and repairs preserving the old suffix. |
 | 4. Transfer | Does the same planner help other policies? | GCIVL infrastructure exists. HIQL integration is planned. |
 
@@ -41,6 +41,8 @@ plan = model.plan(history, B, F, 0.8, suffix=(D, E), seed=7)
 targets = plan.best.targets
 scores = model.score(history, B, F, 0.8, [(C1, D, E), (C2, D, E), (D, E), ()])
 ```
+
+Use `wr route-ranking --help` to evaluate the first plan against direct pursuit and uniform selection, then test candidate coverage with independent execution repeats.
 
 An empty gap preserves D and E. An empty route pursues F directly. The [key-chain and option baselines](docs/experiments.md) remain available. [Route deletion](docs/experiments.md#paired-route-deletion) measures the effect of explicitly supplying an instruction in the key-chain baseline.
 

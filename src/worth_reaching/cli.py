@@ -174,6 +174,24 @@ def _deletion(args: argparse.Namespace) -> dict:
     )
 
 
+def _ranking(args: argparse.Namespace) -> dict:
+    from worth_reaching.adapters import adapter
+    from worth_reaching.evaluation.ranking import run
+
+    return run(
+        args.trained,
+        args.out,
+        adapter(args.env),
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        offset=args.eval_offset,
+        repeats=args.eval_repeats,
+        draws=args.draws,
+        workers=args.eval_workers,
+        screen=args.screen,
+        trials=args.trials,
+    )
+
+
 def _trajectory(args: argparse.Namespace) -> dict:
     from worth_reaching.evaluation.trajectory_jepa import run
 
@@ -431,6 +449,33 @@ def main() -> None:
         help="Also delete contiguous multi-point spans",
     )
     deletion.set_defaults(run=_deletion, extra="ogbench")
+    ranking = commands.add_parser(
+        "route-ranking",
+        help="Test frozen trajectory ranking and candidate coverage on development starts",
+    )
+    ranking.add_argument(
+        "--trained", type=Path, required=True, help="Fitted trajectory-jepa run"
+    )
+    ranking.add_argument("--out", type=Path, required=True)
+    ranking.add_argument("--task", type=int, choices=TASKS, action="append")
+    ranking.add_argument("--eval-offset", type=int, default=0)
+    ranking.add_argument(
+        "--eval-repeats", type=int, default=1, help="Development starts per task"
+    )
+    ranking.add_argument("--eval-workers", type=int, default=1)
+    ranking.add_argument(
+        "--draws", type=int, default=2, help="Use 1 for one route per length"
+    )
+    ranking.add_argument(
+        "--screen", type=int, default=1, help="Selection repeats per candidate"
+    )
+    ranking.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Independent evaluation repeats per candidate",
+    )
+    ranking.set_defaults(run=_ranking, extra="ogbench")
     trajectory = commands.add_parser(
         "trajectory-jepa",
         help="Learn masked latent routes and score whole plans from play",
@@ -465,6 +510,7 @@ def main() -> None:
     trajectory.set_defaults(run=_trajectory, extra="ogbench")
     for command in (
         trajectory,
+        ranking,
         deletion,
         executor,
         scene_regions,

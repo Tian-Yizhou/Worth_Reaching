@@ -15,6 +15,7 @@ from worth_reaching.evaluation.abstraction import (
     world_models_sha,
 )
 from worth_reaching.evaluation.realization import TRACKER
+from worth_reaching.models.continuous_completion import FrozenEncoder
 from worth_reaching.models.realization import tracker_from_weights
 from worth_reaching.models.route_executor import RouteExecutor
 from worth_reaching.models.same import Same
@@ -23,7 +24,10 @@ from worth_reaching.models.trajectory_jepa import Table, TrajectoryJEPA, fit
 from worth_reaching.planning.trajectory_jepa import TrajectoryPolicy
 
 
-def _assets(source, adapter):
+def frozen_encoder(
+    source: Path, adapter: TaskAdapter
+) -> tuple[dict, str, FrozenEncoder]:
+    """Validate shared source manifests and load only the observation codec."""
     base = json.loads((source / "offline/manifest.json").read_text())
     route = json.loads((source / "route/manifest.json").read_text())
     if adapter.environment != base["environment"] or route["task"] != adapter.name:
@@ -35,6 +39,11 @@ def _assets(source, adapter):
     ):
         raise ValueError("different abstract encoders")
     encoder = load_abstract_encoder(base["abstraction"])
+    return base, sha, encoder
+
+
+def _assets(source, adapter):
+    base, sha, encoder = frozen_encoder(source, adapter)
     same = Same.load(source / "route/same.pt", encoder.config.latent_size)
     with np.load(source / "route/key-changes.npz") as changes:
         same.rest = tuple(changes["rest"])

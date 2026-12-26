@@ -317,3 +317,21 @@ uv run --no-sync wr trajectory-jepa --env scene \
   --source results/reach-abstract/scene-7 --reuse results/trajectory-scene \
   --out results/trajectory-scene-extra --eval-offset 61 --eval-repeats 1
 ```
+
+## Test route ranking and candidate coverage
+
+Use a fitted [trajectory JEPA](#train-and-evaluate-trajectory-jepa) run. Its manifest must point to the original frozen sources. No play archive, training updates or simulator snapshots are used. Pick a fresh output directory and unused development offsets.
+
+```bash
+OMP_NUM_THREADS=1 uv run --no-sync wr route-ranking --env scene \
+  --trained results/trajectory-scene --out results/ranking-scene \
+  --eval-offset 100 --eval-repeats 2 --draws 1 --screen 1 --trials 1 --eval-workers 4
+```
+
+Use the matching trained directory for `--env cube-double`. Each task gets `--eval-repeats` resets, optionally restricted by repeated `--task`. For each reset, freeze the first proposal pool, scores and controls before any rollout. The policy sees the initial public observation, goal and full budget. Every arm uses the same frozen route executor and tracker. Keep the complete instruction fixed through the episode. The follower still refreshes keyframes every 16 actions. This isolates the initial instruction and leaves suffix repair and high-level switching out of the comparison.
+
+- **Ranking.** Compare the highest score (`top`) against the empty route (`direct`) and the exact mean of the candidate outcomes including direct (`uniform`). Within each evaluation repeat, `pair_accuracy` compares every successful route to every failed route, awarding half credit to ties. Average informative repeats within starts and eligible starts within tasks. Check the denominators, since all-success and all-failure repeats supply no pairs.
+- **Coverage.** Use `--screen` controller draws to select the route with the most successes. Prefer direct on a tie, then break remaining ties with a separate seed. Report that choice (`selected`) only on independent `--trials` draws. This evaluator can spend extra interactions to identify promising instructions. A small screen can miss good routes. Its result neither measures deployable policy performance nor bounds the best possible route.
+- **Order and content.** Take the highest-scoring route with at least two intermediate targets. Reverse only its intermediates and separately resample a route at its length with an independent proposal seed. Evaluate both on the same trial draws. They cannot win selection or enter `uniform`. The anchor was chosen by score, so a positive predicted margin alone is weak evidence.
+- **Cost.** With seven available slots, the pool contains N = 1 + 7 × draws routes. Each start costs N × screen + (N + 2) × trials episodes. One draw per length gives eight candidates and eighteen episodes at the settings above. The default two draws give fifteen candidates. Use multiple screening and evaluation draws for stronger comparisons.
+- **Records.** Read the checkpoint hashes and protocol in `manifest.json`. Each task/start directory contains `pool.json` (direct first, then generated candidates, then reversed and resampled controls), `route-I.json` with outcomes, steps and keyframe calls, and `paired.json` with selected indices and effects. `summary.json` separates interaction counts, task means and paired contrasts. Intervals resample starts within tasks conditional on the checkpoint and realized controller draws. Few starts can give degenerate intervals. Keep different training seeds separate.

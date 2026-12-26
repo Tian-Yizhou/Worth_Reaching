@@ -14,6 +14,7 @@ import torch
 from worth_reaching.adapters.base import TaskAdapter
 from worth_reaching.data.artifacts import code_revision, write_json
 from worth_reaching.evaluation.abstraction import load_abstraction, world_models_sha
+from worth_reaching.evaluation.paired import paired_stats
 from worth_reaching.evaluation.realization import TRACKER, load_realizer
 from worth_reaching.evaluation.scene_options import load_regions
 from worth_reaching.models.key_chain import KeyChainModels
@@ -305,26 +306,7 @@ def _effects(row: dict) -> dict[str, float]:
 
 
 def _stats(rows: list[dict]) -> dict:
-    # Bootstrap whole matched starts within tasks, averaging eligible tasks equally.
-    rng = np.random.default_rng(7019)
-    by_task = {}
-    for row in rows:
-        by_task.setdefault(row["task"], []).append(_effects(row))
-    result = {}
-    for name in sorted({k for group in by_task.values() for d in group for k in d}):
-        groups = [
-            np.array([d[name] for d in group if name in d])
-            for group in by_task.values()
-        ]
-        groups = [g for g in groups if g.size]
-        count = sum(g.size for g in groups)
-        mean = float(np.mean([g.mean() for g in groups]))
-        interval = None
-        if min(g.size for g in groups) > 1:
-            means = [rng.choice(g, (2000, len(g))).mean(1) for g in groups]
-            interval = np.quantile(np.mean(means, axis=0), [0.025, 0.975]).tolist()
-        result[name] = dict(mean=mean, starts=count, tasks=len(groups), ci95=interval)
-    return result
+    return paired_stats(rows, _effects)
 
 
 def summarize(rows: list[dict]) -> dict:

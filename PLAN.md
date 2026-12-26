@@ -20,7 +20,7 @@ Train on unsegmented play. Condition a predictor with access to both sides of th
 
 ## 3. Plan over variable-length routes
 
-First [check ranking and candidate coverage](docs/architecture.md#what-the-architecture-requires) on a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.
+First [check ranking and candidate coverage](docs/experiments.md#test-route-ranking-and-candidate-coverage) on a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.
 
 **Decision.** Require a paired gain in terminal success and inspect per-task regressions on both development environments before advancing the generality claim. If scores improve only on demonstration structure, diagnose proposal coverage, scoring and execution separately.
 
