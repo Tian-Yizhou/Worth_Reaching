@@ -232,3 +232,49 @@ def test_equivalent_pairs_across_episodes_cover_what_never_changes_within_one():
     differ = first[:, 1] != second[:, 1]
     # Capped at as many pairs across episodes as within them.
     assert 0 < differ.sum() <= len(within[0]) and len(first) <= 2 * len(within[0])
+
+
+@pytest.mark.parametrize("entity_pool", [False, True])
+def test_reach_part_and_free_part_are_trained_by_their_own_terms(entity_pool):
+    """With a reach part, the outcome term trains only the reach slots' path and the
+    latent prediction only the free slots' path; the trunk is trained by the free part
+    (shared pooling) or by the reach part (entity pooling)."""
+    torch = pytest.importorskip("torch")
+    from worth_reaching.models.continuous_completion import (
+        CompletionConfig,
+        reach_size,
+    )
+    from worth_reaching.models.transformer import TokenEncoder, TransformerConfig
+
+    transformer = TransformerConfig(
+        width=16, heads=2, depth=1, slots=3, reach_slots=1, entity_pool=entity_pool
+    )
+    config = CompletionConfig(
+        latent_size=12, backbone="transformer", tokenizer="cube-double-indexed",
+        transformer=transformer,
+    )  # fmt: skip
+    assert reach_size(config) == 4
+    encoder = TokenEncoder("cube-double-indexed", 12, transformer)
+    latent = encoder(torch.randn(5, 37))
+
+    def touched(loss):
+        encoder.zero_grad()
+        loss.backward(retain_graph=True)
+        return {
+            name
+            for name, p in encoder.named_parameters()
+            if p.grad is not None and p.grad.abs().sum() > 0
+        }
+
+    reach = touched(latent[:, :4].square().sum())
+    free = touched(latent[:, 4:].square().sum())
+    assert any(n.startswith("reach_pool") for n in reach)
+    assert not any(n.startswith(("pool.", "norm.")) for n in reach)
+    assert not any(n.startswith(("reach_pool", "reach_norm")) for n in free)
+    assert any(n.startswith("pool.") for n in free)
+    trunk = "blocks."
+    assert any(n.startswith(trunk) for n in reach) == entity_pool
+    assert any(n.startswith(trunk) for n in free) != entity_pool
+    # The embeddings feed the free part in both forms, and the reach part never.
+    assert any(n.startswith("embed.") for n in free)
+    assert not any(n.startswith("embed.") for n in reach)

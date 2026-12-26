@@ -1289,61 +1289,6 @@ def test_dp_values_rank_candidates_by_reach_times_the_dp_value_after_them():
         PlannerConfig(dp="other")
 
 
-def test_chain_value_targets_take_the_held_out_best_and_iterate(tmp_path):
-    np = pytest.importorskip("numpy")
-    torch = pytest.importorskip("torch")
-
-    from worth_reaching.models.chain_value import (
-        ChainTargets,
-        ChainValue,
-        ChainValueConfig,
-        fit_round,
-        held_out_best,
-        round_targets,
-    )
-    from worth_reaching.models.training import load_weights, save_weights
-
-    # Head 0 alone loves candidate 0; the other heads prefer candidate 1, so head 0's
-    # target is its own value of candidate 1.
-    candidates = np.array([[[0.6, 0.2]], [[0.1, 0.6]], [[0.1, 0.9]]], np.float32)
-    np.testing.assert_allclose(held_out_best(candidates)[:, 0], [0.2, 0.6, 0.9])
-
-    rng = np.random.default_rng(0)
-    n, c, size = 64, 3, 4
-    data = ChainTargets(
-        states=rng.normal(size=(n, size)).astype(np.float32),
-        targets=rng.normal(size=(n, size)).astype(np.float32),
-        budgets=np.full(n, 100, np.int32),
-        other=np.zeros(n, bool),
-        first_points=rng.normal(size=(n, c, size)).astype(np.float32),
-        first_offsets=np.full(n, 10, np.int32),
-        first_hops=np.full((2, n, c), 0.5, np.float32),
-        products=np.full((2, n, c), 0.2, np.float32),
-    )
-    labels = round_targets(data, None)
-    np.testing.assert_allclose(labels, 0.2)
-    config = ChainValueConfig(updates=50, batch_size=16, width=16, depth=1)
-    value = fit_round(
-        data, labels, config, 750, 0, torch.device("cpu"), log=lambda _: None
-    )
-    # A later round adds candidates, hop 0.5 times the previous value: each head's
-    # target is one of its own candidate values.
-    later = round_targets(data, value)
-    tails = value.score(
-        data.first_points.reshape(-1, size), np.repeat(data.targets, c, 0), 90
-    ).reshape(2, n, c)
-    own = np.concatenate([data.products, 0.5 * tails], axis=-1)
-    assert later.shape == (2, n)
-    assert np.all(np.isclose(own, later[..., None], atol=1e-5).any(-1))
-    save_weights(tmp_path / "v.pt", value.weights)
-    again = ChainValue.from_weights(load_weights(tmp_path / "v.pt"))
-    np.testing.assert_allclose(
-        again.score(data.states, data.targets, data.budgets),
-        value.score(data.states, data.targets, data.budgets),
-        rtol=1e-5,
-    )
-
-
 def test_arms_that_need_a_further_model_run_only_when_named():
     pytest.importorskip("torch")
     from worth_reaching.evaluation.options import (

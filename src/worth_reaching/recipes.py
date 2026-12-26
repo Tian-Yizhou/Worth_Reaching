@@ -188,6 +188,12 @@ def abstraction(args: argparse.Namespace):
         equivalent_draws=args.abstract_outcome_pairs,
         across_draws=args.abstract_across_draws,
         source=args.abstract_from,
+        latent_size=args.abstract_latent_size,
+        slots=args.abstract_slots,
+        reach_slots=args.abstract_reach_slots,
+        entity_pool=args.abstract_entity_pool,
+        encoder_horizon=args.abstract_encoder_horizon,
+        tokenizer=args.abstract_tokenizer,
     )
 
 
@@ -245,6 +251,44 @@ def add_abstraction_arguments(command) -> None:
         default=20_000_000,
         help="Pairs of any two archive states drawn to find more that the success "
         "test cannot tell apart, across episodes (0: same-episode pairs only)",
+    )
+    command.add_argument(
+        "--abstract-latent-size",
+        type=int,
+        default=0,
+        help="The abstract encoder's latent size (0: the full model's)",
+    )
+    command.add_argument(
+        "--abstract-slots",
+        type=int,
+        default=0,
+        help="The abstract encoder's latent slots (0: the full model's)",
+    )
+    command.add_argument(
+        "--abstract-reach-slots",
+        type=int,
+        default=0,
+        help="Leading slots of the abstract latent that form the reach part: own "
+        "pooling of the detached trunk, trained by the outcome term only; latent "
+        "prediction reads the other slots (0: one shared latent)",
+    )
+    command.add_argument(
+        "--abstract-entity-pool",
+        action="store_true",
+        help="With a reach part, the free slots pool the token embeddings before "
+        "any cross-token attention",
+    )
+    command.add_argument(
+        "--abstract-encoder-horizon",
+        type=int,
+        default=0,
+        help="Longest offset the abstract encoder's latent prediction is trained on "
+        "(0: the world model's horizon)",
+    )
+    command.add_argument(
+        "--abstract-tokenizer",
+        default="",
+        help="The abstract encoder's tokenizer (empty: the full model's)",
     )
     command.add_argument(
         "--abstract-from",

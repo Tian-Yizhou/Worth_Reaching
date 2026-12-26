@@ -130,7 +130,7 @@ OPTIONS = (
     "--value-options", 64, "--value-heads", 2, "--online-rounds", 1,
     "--online-episodes", 2, "--online-updates", 2, "--samples", 2,
 )  # fmt: skip
-SMOKE = Path("configs/pointmaze/completion-smoke.toml")
+SMOKE = Path("configs/scene/completion-smoke.toml")
 REGIONS = (
     "--latent-updates", 2, "--latent-batch-size", 16, "--region-updates", 2, "--decoder-windows", 8,
     "--task", 2, "--eval-repeats", 1, "--sample-repeats", 1, "--recall-levels", 0.75,

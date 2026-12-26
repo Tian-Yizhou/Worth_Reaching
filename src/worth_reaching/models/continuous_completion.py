@@ -120,6 +120,9 @@ class CompletionConfig:
     tokenizer: str = ""
     """Registered tokenizer of the task's observations, for the transformer backbone."""
     transformer: TransformerConfig = TransformerConfig()
+    encoder_horizon: int = 0
+    """Longest offset the predictive encoder's latent prediction is trained on (its
+    own windows); 0: `max_horizon`. The predictor and flow keep `max_horizon`."""
     max_action_budget: ClassVar[int | None] = None
 
     def __post_init__(self) -> None:
@@ -161,6 +164,10 @@ class CompletionConfig:
             or not np.isfinite(self.learning_rate)
             or self.learning_rate <= 0
             or self.max_horizon <= self.queries
+            or not (
+                self.encoder_horizon == 0
+                or self.queries < self.encoder_horizon <= self.max_horizon
+            )
             or (
                 self.max_action_budget is not None
                 and self.max_action_budget < self.max_horizon
@@ -175,6 +182,15 @@ class CompletionConfig:
 @dataclass(frozen=True, slots=True)
 class BudgetedCompletionConfig(CompletionConfig):
     max_action_budget: int | None = None
+
+
+def reach_size(config: CompletionConfig) -> int:
+    """Leading latent dims the outcome head's distance reads: the reach part's slots
+    (`TransformerConfig.reach_slots`), else the whole latent."""
+    slots = config.transformer.reach_slots if config.backbone == "transformer" else 0
+    if not slots:
+        return config.latent_size
+    return config.latent_size // config.transformer.slots * slots
 
 
 class LatentTrajectory(nn.Module):
@@ -273,9 +289,11 @@ def _features(
     config: CompletionConfig,
     goal_encode: Callable[[Tensor], Tensor] | None = None,
     goal_latent: Tensor | None = None,
+    horizon: int = 0,
 ) -> Tensor:
     """Predictor inputs from normalized observations and goals. The goal is encoded by
-    `goal_encode` (default `encode`), or given directly as `goal_latent`."""
+    `goal_encode` (default `encode`), or given directly as `goal_latent`. Offsets are
+    fractions of `horizon` (default `max_horizon`)."""
     present = present.bool()
     history = encode(observations).masked_fill(~present[..., None], 0)
     actions = actions.masked_fill(~present[..., None], 0)
@@ -291,7 +309,7 @@ def _features(
                 present.float(),
                 encoded_goal,
                 remaining[:, None] / (config.max_action_budget or config.max_horizon),
-                offsets / config.max_horizon,
+                offsets / (horizon or config.max_horizon),
             ),
             dim=-1,
         )
@@ -306,7 +324,7 @@ def _features(
             observations[:, -1, :2],
             goal[:, :2],
             remaining[:, None] / (config.max_action_budget or config.max_horizon),
-            offsets / config.max_horizon,
+            offsets / (horizon or config.max_horizon),
         ),
         dim=-1,
     )
@@ -486,7 +504,10 @@ class LearnedCompletion:
         reaches `goal` within `budget` actions."""
         if self.reach is None:
             raise ValueError("This completion kept no outcome head")
-        distance = np.linalg.norm(np.asarray(states) - goal, axis=-1)
+        size = reach_size(self.config)
+        distance = np.linalg.norm(
+            np.asarray(states)[..., :size] - np.asarray(goal)[..., :size], axis=-1
+        )
         scale = self.config.max_action_budget or self.config.max_horizon
         bias = float(self.reach(tensor([[budget / scale]]))[0, 0])
         return 1 / (1 + np.exp(distance - bias))
@@ -719,8 +740,9 @@ class PredictiveEncoder(nn.Module):
     def reach_logit(self, states: Tensor, goals: Tensor, budgets: Tensor) -> Tensor:
         """Logit of reaching the goal within the budget: a function of the budget
         minus the latent distance, so the geometry carries reachability."""
-        encode = self.encoder
-        distance = (encode(states) - encode(goals)).square().sum(-1).add(1e-6).sqrt()
+        encode, size = self.encoder, reach_size(self.config)
+        delta = (encode(states) - encode(goals))[..., :size]
+        distance = delta.square().sum(-1).add(1e-6).sqrt()
         budget = budgets[:, None] / (
             self.config.max_action_budget or self.config.max_horizon
         )
@@ -741,32 +763,45 @@ def _rows(value: Tensor, rows: int) -> Tensor:
 
 
 def predictive_loss(model: PredictiveEncoder, batch):
+    """Latent prediction, variance-covariance and outcome terms, and with
+    `invariance_weight` the invariance term. With a reach part, prediction and the
+    variance-covariance term read the free dims only (the reach dims enter the
+    predictor detached, never as its targets), and the outcome term's distance reads
+    the reach dims (`PredictiveEncoder.reach_logit`); the invariance term reads all."""
     config = model.config
+    split = reach_size(config) % config.latent_size
     pairs = ()
     if config.invariance_weight:
         *batch, first, second = batch
         pairs = (model.encoder(first) - model.encoder(second),)
     *context, targets, states, goals, budgets, reached = batch
     model.update_target()
-    encode = model.encoder
-    if config.backbone == "transformer" and config.transformer.token_mask:
+    drop = config.transformer.token_mask if config.backbone == "transformer" else 0.0
+
+    def encode(observations):
         # Masked latent prediction: the online encoder sees context observations
         # with tokens dropped; the EMA target encodes the full future observations.
-        def encode(observations):
-            return model.encoder(observations, drop=config.transformer.token_mask)
+        latent = (
+            model.encoder(observations, drop=drop)
+            if drop
+            else model.encoder(observations)
+        )
+        if split:
+            latent = torch.cat((latent[..., :split].detach(), latent[..., split:]), -1)
+        return latent
 
-    features = _features(encode, *context, config)
+    features = _features(encode, *context, config, horizon=config.encoder_horizon)
     with torch.no_grad():
-        encoded = model.target(targets)
+        encoded = model.target(targets)[..., split:]
     rows = len(targets)
-    online = model.encoder(targets.flatten(0, 1))
+    online = model.encoder(targets.flatten(0, 1))[..., split:]
     regularizer = _variance_covariance(online)
     logits = model.reach_logit(states, goals, budgets)
     outcome = nn.functional.binary_cross_entropy_with_logits(
         logits, reached, reduction="none"
     )
     return (
-        (model.predictor(features) - encoded, None),
+        (model.predictor(features)[..., split:] - encoded, None),
         (_rows(config.variance_weight * regularizer, rows), None),
         ((config.outcome_weight * outcome).add(1e-8).sqrt(), None),
         *((gap * config.invariance_weight**0.5, None) for gap in pairs),
@@ -877,18 +912,29 @@ def fit(
     equivalents: tuple[np.ndarray, np.ndarray] | None = None,
     codec: ObservationCodec | None = None,
     goal_codec: ObservationCodec | None = None,
+    encoder_windows: MaskedBatch | None = None,
 ) -> LearnedCompletion:
     """Train the encoder, then the predictor and the flow on its frozen encodings.
 
     A predictive encoder needs `outcomes`, archive segments labeled with the task's
     success test (`label_outcomes`), and with `invariance_weight` the `equivalents`
     (`label_equivalents`). A given frozen `codec` is kept instead of training one. With
-    a `goal_codec`, the predictor reads the goal through it: a path model."""
+    a `goal_codec`, the predictor reads the goal through it: a path model. The encoder
+    is trained on `encoder_windows` (sampled up to `encoder_horizon`) when given."""
+    if bool(config.encoder_horizon) != (encoder_windows is not None) and codec is None:
+        raise ValueError("Give encoder windows exactly when the encoder horizon is set")
     targets = tensor((training.targets - mean) / scale)
     reach = None
     if codec is None:
         codec, reach = _fit_codec(
-            training, outcomes, mean, scale, config, out, resume, equivalents
+            training if encoder_windows is None else encoder_windows,
+            outcomes,
+            mean,
+            scale,
+            config,
+            out,
+            resume,
+            equivalents,
         )
     features = public_features(
         codec, training.context, mean, scale, config, goal_codec=goal_codec

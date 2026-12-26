@@ -125,6 +125,30 @@ def segments(archive, size: int, rng: np.random.Generator, longest: int):
     return current, starts + spans, rows, place >= 1
 
 
+def chain_segments(archive, size: int, rng: np.random.Generator, next_change):
+    """Segments whose points are the next 1-`POINTS` key changes after the current row
+    (`next_change`: for every row, the first later row that begins a key change, or its
+    episode's last row), the last at the segment's end."""
+    lengths = archive.episode_lengths
+    begins = archive.ends - lengths
+    episodes = rng.choice(np.flatnonzero(lengths >= MIN_SEGMENT), size=size)
+    current = rng.integers(begins[episodes], archive.ends[episodes])
+    count = rng.integers(1, POINTS + 1, size=size)
+    chain = np.empty((size, POINTS), np.int64)
+    chain[:, 0] = next_change[current]
+    for k in range(1, POINTS):
+        chain[:, k] = next_change[chain[:, k - 1]]
+    # Repeats at the episode's end are one point.
+    distinct = np.concatenate(
+        (np.ones((size, 1), bool), chain[:, 1:] != chain[:, :-1]), 1
+    ).cumsum(1)
+    count = np.minimum(count, distinct[:, -1])
+    end = chain[np.arange(size), count - 1]
+    place = np.arange(POINTS)[None] - (POINTS - count[:, None])
+    rows = chain[np.arange(size)[:, None], np.maximum(place, 0)]
+    return current, end, rows, place >= 0
+
+
 def route_input(points: np.ndarray, present: np.ndarray):
     """Flattened route points (absent ones zero) and their places (absent: -1)."""
     flat = np.where(present[..., None], points, 0).reshape(len(points), -1)
@@ -144,8 +168,13 @@ class RouteBatches:
     seed: int
     longest: int
     contribution: object = None
+    chains: np.ndarray | None = None
+    """`next_change` of every row: train on chains of key changes instead of evenly
+    spaced points (`chain_segments`)."""
 
     def _draw(self, rng):
+        if self.chains is not None:
+            return chain_segments(self.archive, self.size, rng, self.chains)
         if self.contribution is None:
             return segments(self.archive, self.size, rng, self.longest)
         now, end, rows, present = segments(
@@ -254,9 +283,11 @@ def fit_route_executor(
     out: Path,
     config: RealizationConfig,
     contribution=None,
+    chains: np.ndarray | None = None,
 ) -> RouteExecutor:
     """Train on the demonstrations `archive`, whose rows `regions` encodes in the
-    abstract latent; `norms` (mean, scale, step scale) are the realizer's."""
+    abstract latent; `norms` (mean, scale, step scale) are the realizer's. With
+    `chains` (every row's next key change), the points are key changes."""
     batches = RouteBatches(
         archive,
         regions,
@@ -265,6 +296,7 @@ def fit_route_executor(
         seed=int(seed),
         longest=longest,
         contribution=contribution,
+        chains=chains,
     )
     torch.manual_seed(int(seed))
     model = RouteVelocity(archive.observations.shape[-1], regions.shape[-1], config)

@@ -109,8 +109,10 @@ TOKENIZERS = {
         "worth_reaching.tasks.ogbench_manipulation.tokens",
         "CubeDoubleTokenizer",
     ),
-    "babyai": ("worth_reaching.tasks.babyai.tokens", "BabyAITokenizer"),
-    "craftax": ("worth_reaching.tasks.craftax.tokens", "CraftaxTokenizer"),
+    "cube-double-indexed": (
+        "worth_reaching.tasks.ogbench_manipulation.tokens",
+        "CubeDoubleIndexedTokenizer",
+    ),
 }
 
 

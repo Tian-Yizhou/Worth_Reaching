@@ -65,12 +65,29 @@ class AbstractConfig:
     """A directory whose world-models.pt holds an abstract world model trained on the
     same full model with these settings, to reuse instead of training one; it needs
     no path model when a realizer or a region executor replaces it."""
+    latent_size: int = 0
+    slots: int = 0
+    reach_slots: int = 0
+    entity_pool: bool = False
+    encoder_horizon: int = 0
+    tokenizer: str = ""
+    """The abstract encoder's structure where it differs from the full model's (0 or
+    empty: the full model's): latent size and slots, the reach part and entity
+    pooling (`TransformerConfig`), the encoder's prediction horizon
+    (`CompletionConfig.encoder_horizon`) and the tokenizer."""
 
     def __post_init__(self) -> None:
         if (
             not self.invariance_weight > 0
             or min(self.outcome_pairs, self.equivalent_draws) < 1
-            or self.across_draws < 0
+            or min(
+                self.across_draws,
+                self.latent_size,
+                self.slots,
+                self.reach_slots,
+                self.encoder_horizon,
+            )
+            < 0
         ):
             raise ValueError("Use a positive invariance weight and pair counts")
 
@@ -93,6 +110,11 @@ def fit_abstraction(
         raise ValueError("The path model reads goal latents: use the transformer")
     seed = full.config.seed
     settings = abstract_settings(full, config)
+    if path and settings.latent_size != full.config.latent_size:
+        raise ValueError(
+            "The path model reads abstract goals in the full latent's size: keep the "
+            "latent size, or replace the path model (--realize)"
+        )
     outcomes = label_outcomes(
         archive,
         reached,
@@ -109,6 +131,15 @@ def fit_abstraction(
     )
     if not len(equivalents[0]):
         raise ValueError("No two states of an episode pass the success test together")
+    encoder_windows = None
+    if settings.encoder_horizon:
+        encoder_windows = archive.sample_windows(
+            np.random.default_rng([seed, 800]),
+            settings.windows,
+            history=settings.history,
+            queries=settings.queries,
+            max_horizon=settings.encoder_horizon,
+        )
     abstract = fit(
         windows,
         heldout,
@@ -118,6 +149,7 @@ def fit_abstraction(
         out / "abstract",
         outcomes=outcomes,
         equivalents=equivalents,
+        encoder_windows=encoder_windows,
     )
     if not path:
         return abstract, None
@@ -137,11 +169,21 @@ def fit_abstraction(
 def abstract_settings(full: LearnedCompletion, config: AbstractConfig):
     """The abstract world model's settings: the full model's, with the predictive
     representation, invariance and outcome supervision."""
+    base = full.config
     return replace(
-        full.config,
+        base,
         representation="predictive",
         invariance_weight=config.invariance_weight,
         outcome_pairs=config.outcome_pairs,
+        latent_size=config.latent_size or base.latent_size,
+        tokenizer=config.tokenizer or base.tokenizer,
+        encoder_horizon=config.encoder_horizon,
+        transformer=replace(
+            base.transformer,
+            slots=config.slots or base.transformer.slots,
+            reach_slots=config.reach_slots,
+            entity_pool=config.entity_pool,
+        ),
     )
 
 

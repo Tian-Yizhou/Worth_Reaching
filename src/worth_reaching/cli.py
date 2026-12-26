@@ -13,24 +13,11 @@ from worth_reaching.recipes import (
     realize,
     region_executor,
 )
-from worth_reaching.tasks.budget_routes.cli import (
-    register_commands as register_budget_routes,
-)
-from worth_reaching.tasks.dependency_grid.cli import (
-    register_commands as register_dependency_grid,
-)
 from worth_reaching.tasks.ogbench_manipulation.spec import SCENE, TASKS
-from worth_reaching.tasks.pointmaze.cli import register_commands as register_pointmaze
-from worth_reaching.token_cli import register_commands as register_tokens
 
 EXPERIMENT_MODULES = {
-    "minigrid",
-    "craftax",
-    "jax",
     "gymnasium",
-    "gymnasium_robotics",
     "h5py",
-    "minari",
     "mujoco",
     "numpy",
     "ogbench",
@@ -41,56 +28,6 @@ def _devices(args: argparse.Namespace) -> dict[str, object]:
     from worth_reaching.models.training import describe
 
     return describe()
-
-
-def _attempt_compare(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.attempt_selection import compare_attempt_banks
-
-    return compare_attempt_banks(args.train, args.dev, args.test, args.out, args.seed)
-
-
-def _manipulation_latent(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.ogbench_manipulation import ExecutorConfig, run
-    from worth_reaching.models.continuous_completion import CompletionConfig
-
-    return run(
-        SCENE,
-        args.data_dir,
-        args.out,
-        completion_recipe(
-            CompletionConfig(
-                windows=8000,
-                max_horizon=SCENE.action_limit,
-                codec_updates=350,
-                predictor_updates=1000,
-                flow_updates=450,
-            ),
-            args,
-        ),
-        ExecutorConfig(updates=args.executor_updates),
-        split=args.eval_split,
-        task=tuple(dict.fromkeys(args.task)) if args.task is not None else None,
-        repeats=args.eval_repeats,
-        limit=args.eval_steps,
-        resume=args.resume,
-        eval_workers=args.eval_workers,
-    )
-
-
-def _scene_reachability(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.scene_reachability import run
-
-    return run(
-        args.checkpoint,
-        args.data_dir / f"{SCENE.dataset}-val.npz",
-        args.out,
-        seed=args.seed,
-        offsets=args.offsets,
-        budgets=args.budgets,
-        cases_per_group=args.cases_per_group,
-        replay_from=args.replay_from,
-        waypoints=args.waypoints,
-    )
 
 
 def _task(args: argparse.Namespace):
@@ -194,20 +131,31 @@ def _scene_route_executor(args: argparse.Namespace) -> dict[str, object]:
     )
 
 
-def _scene_evaluate(args: argparse.Namespace) -> dict[str, object]:
-    from worth_reaching.evaluation.ogbench_manipulation import evaluate_frozen_scene
+def _key_chain(args: argparse.Namespace) -> dict[str, object]:
+    from worth_reaching.evaluation.key_chain import run
+    from worth_reaching.models.key_chain import ChainConfig
 
-    return evaluate_frozen_scene(
-        args.checkpoint,
+    adapter = _task(args)
+    return run(
+        args.trained,
+        args.route,
         args.out,
-        tasks=tuple(dict.fromkeys(args.task)) if args.task is not None else TASKS,
+        adapter,
         split=args.eval_split,
+        tasks=tuple(dict.fromkeys(args.task)) if args.task else adapter.tasks,
         repeats=args.eval_repeats,
-        limit=args.eval_steps,
-        backend=args.backend,
-        eval_workers=args.eval_workers,
-        batch_size=args.batch_size,
-        device=args.device,
+        workers=args.eval_workers,
+        config=ChainConfig(
+            reach_updates=args.reach_updates,
+            completion_updates=args.completion_updates,
+            value_updates=args.value_updates,
+            improve_updates=args.improve_updates,
+            samples=args.chain_samples,
+        ),
+        executor_updates=args.executor_updates,
+        samples=args.samples,
+        models_from=args.models_from,
+        executor_from=args.executor_from,
     )
 
 
@@ -223,85 +171,6 @@ def main() -> None:
         "devices", help="Report the devices available for training"
     )
     devices.set_defaults(run=_devices, extra="training")
-    register_dependency_grid(commands)
-    register_budget_routes(commands)
-    pointmaze = register_pointmaze(commands)
-    register_tokens(commands)
-    scene = commands.add_parser(
-        "scene-latent",
-        help="Train and evaluate latent planning on state-based OGBench Scene",
-    )
-    scene.add_argument(
-        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
-    )
-    scene.add_argument("--out", type=Path, required=True)
-    scene.add_argument("--seed", type=int)
-    scene.add_argument("--windows", type=int)
-    scene.add_argument("--executor-updates", type=int, default=2500)
-    scene.add_argument("--codec-updates", type=int)
-    scene.add_argument("--predictor-updates", type=int)
-    scene.add_argument("--flow-updates", type=int)
-    scene.add_argument(
-        "--task",
-        type=int,
-        choices=TASKS,
-        action="append",
-        help="Select an official task (repeat to evaluate several in one run)",
-    )
-    scene.add_argument("--eval-split", choices=("dev", "test"), default="dev")
-    scene.add_argument("--eval-repeats", type=int, default=2)
-    scene.add_argument(
-        "--eval-workers",
-        type=int,
-        default=1,
-        help="Number of CPU processes for independent matched starts",
-    )
-    scene.add_argument(
-        "--eval-steps",
-        type=int,
-        help="Action limit (defaults to the official task limit)",
-    )
-    scene.set_defaults(run=_manipulation_latent, extra="ogbench")
-    reachability = commands.add_parser(
-        "scene-reachability", help="Probe a frozen Scene controller on achieved goals"
-    )
-    reachability.add_argument(
-        "--checkpoint", type=Path, required=True, help="Directory from scene-latent"
-    )
-    reachability.add_argument(
-        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
-    )
-    reachability.add_argument("--out", type=Path, required=True)
-    reachability.add_argument("--seed", type=int, default=803)
-    reachability.add_argument("--offsets", nargs="+", type=int, default=[16, 32, 64])
-    reachability.add_argument(
-        "--budgets", nargs="+", type=int, default=[16, 32, 64, 128]
-    )
-    reachability.add_argument("--cases-per-group", type=int, default=6)
-    reachability.add_argument(
-        "--waypoints", choices=("mixed", "drawer-insertion"), default="mixed"
-    )
-    reachability.add_argument(
-        "--replay-from",
-        type=Path,
-        help="Reuse recorded-action replays from an identical waypoint bank",
-    )
-    reachability.set_defaults(run=_scene_reachability, extra="ogbench")
-    evaluate = commands.add_parser(
-        "scene-evaluate",
-        help="Evaluate frozen Scene weights on CPU or batched CUDA physics",
-    )
-    evaluate.add_argument("--checkpoint", type=Path, required=True)
-    evaluate.add_argument("--out", type=Path, required=True)
-    evaluate.add_argument("--task", action="append", choices=TASKS, type=int)
-    evaluate.add_argument("--eval-split", choices=("dev", "test"), default="dev")
-    evaluate.add_argument("--eval-repeats", type=int, default=4)
-    evaluate.add_argument("--eval-steps", type=int, default=SCENE.action_limit)
-    evaluate.add_argument("--backend", choices=("cpu", "warp"), default="cpu")
-    evaluate.add_argument("--eval-workers", type=int, default=1)
-    evaluate.add_argument("--batch-size", type=int, default=16)
-    evaluate.add_argument("--device", default="cuda:0")
-    evaluate.set_defaults(run=_scene_evaluate, extra="ogbench")
     executor = commands.add_parser(
         "scene-executor",
         help="Train a GCIVL Scene executor and measure direct success on official tasks",
@@ -458,28 +327,62 @@ def main() -> None:
         help="Ablation: demonstrations not weighted by contribution",
     )
     route_executor.set_defaults(run=_scene_route_executor, extra="ogbench")
+    key_chain = commands.add_parser(
+        "key-chain",
+        help="Train and evaluate the planner over goal-conditioned chains of key changes",
+    )
+    key_chain.add_argument(
+        "--trained",
+        type=Path,
+        required=True,
+        help="A scene-options run with an abstract world model and a realizer",
+    )
+    key_chain.add_argument(
+        "--route",
+        type=Path,
+        required=True,
+        help="Its scene-route-executor directory (the Same network and key changes)",
+    )
+    key_chain.add_argument("--out", type=Path, required=True)
+    key_chain.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    key_chain.add_argument("--task", type=int, action="append")
+    key_chain.add_argument("--eval-split", choices=("dev", "test"), default="dev")
+    key_chain.add_argument("--eval-repeats", type=int, default=20)
+    key_chain.add_argument("--eval-workers", type=int, default=16)
+    key_chain.add_argument("--reach-updates", type=int, default=30_000)
+    key_chain.add_argument("--completion-updates", type=int, default=60_000)
+    key_chain.add_argument("--value-updates", type=int, default=60_000)
+    key_chain.add_argument(
+        "--improve-updates",
+        type=int,
+        default=10_000,
+        help="Fine-tuning the completion toward the fills the value rates highest",
+    )
+    key_chain.add_argument(
+        "--chain-samples",
+        type=int,
+        default=2_000_000,
+        help="Training samples per model",
+    )
+    key_chain.add_argument("--executor-updates", type=int, default=100_000)
+    key_chain.add_argument(
+        "--samples", type=int, default=32, help="Chains sampled per decision"
+    )
+    key_chain.add_argument("--models-from", type=Path)
+    key_chain.add_argument("--executor-from", type=Path)
+    key_chain.set_defaults(run=_key_chain, extra="ogbench")
     from worth_reaching.adapters import ADAPTERS
 
-    for command in (executor, scene_regions, scene_options, route_executor):
+    for command in (executor, scene_regions, scene_options, route_executor, key_chain):
         command.add_argument(
             "--env",
             choices=sorted(ADAPTERS),
             default="scene",
             help="The task, through its adapter (default: scene)",
         )
-    comparison = commands.add_parser(
-        "attempt-compare", help="Fit and compare shared-bank selectors"
-    )
-    for split in ("train", "dev", "test"):
-        comparison.add_argument(f"--{split}", type=Path, required=True)
-    comparison.add_argument("--out", type=Path, required=True)
-    comparison.add_argument("--seed", type=int, default=43301)
-    comparison.set_defaults(run=_attempt_compare, extra="training")
-    for command in (pointmaze, scene):
-        command.add_argument(
-            "--resume", type=Path, help="Continue from a compatible Lightning run"
-        )
-    for command in (pointmaze, scene, scene_regions):
+    for command in (scene_regions,):
         command.add_argument(
             "--config", type=Path, help="TOML completion recipe with a [model] table"
         )
