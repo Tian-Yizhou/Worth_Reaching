@@ -171,6 +171,10 @@ class TokenEncoder(nn.Module):
             kept.scatter_(-1, first, True)
             mask = mask & kept
         embedded = self.embed(features, kinds)
+        return self.encode_tokens(embedded, mask).reshape(*lead, -1)
+
+    def encode_tokens(self, embedded: Tensor, mask: Tensor) -> Tensor:
+        """Pool a batch of aligned token embeddings, including composed contexts."""
         if not self.reach_slots:
             tokens = self.blocks(embedded, src_key_padding_mask=~mask)
             pooled = self.norm(self.pool(tokens, ~mask))
@@ -188,7 +192,7 @@ class TokenEncoder(nn.Module):
             reach = self.reach_norm(self.reach_pool(tokens, ~mask))
             pooled = torch.cat((reach, free), 1)
         slots = torch.einsum("bkw,kws->bks", pooled, self.out)
-        return slots.reshape(*lead, -1)
+        return slots.flatten(1)
 
 
 class SequencePredictor(nn.Module):

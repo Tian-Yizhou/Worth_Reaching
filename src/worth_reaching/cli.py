@@ -206,6 +206,21 @@ def _unified(args: argparse.Namespace) -> dict:
     )
 
 
+def _transfer(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.transfer import run
+
+    return run(
+        args.trained,
+        args.out,
+        _task(args),
+        offset=args.eval_offset,
+        repeats=args.eval_repeats,
+        trials=args.trials,
+        workers=args.eval_workers,
+        readout=args.readout,
+    )
+
+
 def _ranking(args: argparse.Namespace) -> dict:
     from worth_reaching.adapters import adapter
     from worth_reaching.evaluation.ranking import run
@@ -514,6 +529,23 @@ def main() -> None:
     ]:
         unified.add_argument("--" + name, type=int, default=default)
     unified.set_defaults(run=_unified, extra="ogbench")
+    transfer = commands.add_parser(
+        "transfer-eval",
+        help="Compare transferred changes and JEPA completion with a frozen controller",
+    )
+    transfer.add_argument("--trained", type=Path, required=True)
+    transfer.add_argument("--out", type=Path, required=True)
+    transfer.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    transfer.add_argument(
+        "--readout", choices=("predictive", "reach"), default="predictive"
+    )
+    transfer.add_argument("--eval-offset", type=int, default=0)
+    transfer.add_argument("--eval-repeats", type=int, default=1)
+    transfer.add_argument("--eval-workers", type=int, default=1)
+    transfer.add_argument("--trials", type=int, default=1)
+    transfer.set_defaults(run=_transfer, extra="ogbench")
     ranking = commands.add_parser(
         "route-ranking",
         help="Test frozen trajectory ranking and candidate coverage on development starts",
@@ -583,6 +615,7 @@ def main() -> None:
         trajectory,
         unified,
         compare,
+        transfer,
         ranking,
         deletion,
         executor,

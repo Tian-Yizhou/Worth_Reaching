@@ -32,6 +32,8 @@ The main planner proposes sparse latent changes. Conditional flow matching gener
 
 The [sparse completion experiment](docs/experiments.md#sparse-completion) asks which changes help predict a hidden endpoint. Use `wr trajectory-jepa --change-targets predictive` with a frozen source. Compare with `random` at the same retained lengths and `full` with every sampled candidate. This opt-in study leaves the reference planner unchanged.
 
+The [cross-trajectory experiment](docs/transfer.md) tests whether changes from different play episodes can be combined in a new scene. Use `wr transfer-eval` to compare copying, local edits, completion and their combination with the same frozen controller.
+
 Run [trajectory JEPA](docs/experiments.md#train-and-evaluate-trajectory-jepa) with a frozen encoder and route executor. The model accepts latent states, public actions and the remaining fraction of the task budget.
 
 ```python

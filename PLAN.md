@@ -24,6 +24,10 @@ Train on unsegmented play. Condition a predictor with access to both sides of th
 
 **Next check.** Separate hidden events from events that never occurred. Use naturally varying play and the outcomes actually observed. Test whether genuine ordered sequences predict held-out outcomes better than matched order swaps, including contexts in which the preferred continuation changes. Treat a synthetic edit as an evaluation query. It has no observed outcome until executed. Require the same executor and paired terminal effects for claims about useful instructions.
 
+### Can parts of a plan come from different demonstrations?
+
+[Transfer local changes](docs/transfer.md) between contexts with the encoder and executor fixed. Measure retrieval coverage, then execute matched full and partial donor states. Compare against goal-only execution, completion and a hybrid. Check both orders under the same budget before attributing any gain to sequencing.
+
 ## 3. Plan over variable-length routes
 
 First [check ranking and candidate coverage](docs/experiments.md#test-route-ranking-and-candidate-coverage) on a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.
