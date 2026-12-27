@@ -216,6 +216,7 @@ def _paired_routes(args: argparse.Namespace) -> dict:
         args.out,
         task,
         reuse=args.reuse,
+        held_out_gaps=args.held_out_gaps,
         train_tasks=tuple(args.train_task or task.tasks),
         train_offset=args.train_offset,
         train_repeats=args.train_repeats,
@@ -565,6 +566,11 @@ def main() -> None:
         "--reuse",
         type=Path,
         help="Evaluate a fitted paired-routes run without training",
+    )
+    paired.add_argument(
+        "--held-out-gaps",
+        action="store_true",
+        help="On held-out tasks, replay a shared history and evaluate fills before a fixed suffix (requires --reuse)",
     )
     paired.add_argument("--out", type=Path, required=True)
     paired.add_argument(

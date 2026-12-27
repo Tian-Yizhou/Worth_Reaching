@@ -57,3 +57,24 @@ def test_route_learning_preserves_suffix_and_generator_and_refuses_dev(tmp_path)
     for r, s in zip(edit.candidates, replay.candidates, strict=True):
         np.testing.assert_array_equal(r.targets, s.targets)
     assert not np.array_equal(edit.original.scores, replay.original.scores)
+
+
+def test_committed_suffix_cannot_be_dropped_by_choosing_the_direct_control():
+    from worth_reaching.evaluation.paired_routes import _choose_gap, _gap_report
+
+    class Critic:
+        def score(self, history, current, goal, remaining, alternatives):
+            assert len(history) == 1 and remaining == 0.7
+            assert all(r[-1] is alternatives[1][-1] for r in alternatives[1:])
+            return np.array([1.0, 0.1, 0.8, 0.3])
+
+    args = ([([0.0, 1.0, 2.0], [0.0])], np.zeros(3), np.ones(3), 0.7)
+    model = TrajectoryJEPA(np.zeros(3), np.ones(3), 1, width=16, depth=1).eval()
+    batch = alternatives(model, *args, seed=7)
+    decision = _choose_gap({"paired": Critic()}, *args, batch)
+    assert decision["choices"]["paired"] == 2
+    record = dict(task=5, outcomes=[0, 0, 1, 0], **decision)
+    report = _gap_report({}, [record])
+    assert report["informative"] == 1
+    assert report["metrics"]["paired"]["mean"] == 1
+    assert report["metrics"]["uniform"]["mean"] == pytest.approx(1 / 3)

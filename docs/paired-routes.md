@@ -41,10 +41,6 @@ The output includes `manifest.json`, training histories, gaps, instructions, out
 
 Load either checkpoint with `TrajectoryJEPA.load`. For unconstrained planning use `alternatives(model, history, current, goal, remaining, seed=seed).candidates` from [paired_routes.py](../src/worth_reaching/models/paired_routes.py), then `model.score` over the intermediate sequences. For mandatory user anchors, use `model.plan(..., prefix=L, suffix=R)` to preserve them. The gain is a model prediction. Measure it with independent executions before drawing a causal conclusion.
 
-## Position relative to earlier work
-
-[HIQL](https://arxiv.org/abs/2307.11949) learns hierarchical policies with latent states as high-level actions. [HDFlow](https://proceedings.mlr.press/v306/nandiraju26a.html) generates strategic subgoal sequences and realizes trajectories through flow. The claim to test here is narrower. Does supervision on executed edits of a whole instruction improve the selection of useful changes from play, given the same low-level policy and interaction budget? These comparisons alone establish no novelty claim.
-
 To evaluate the same two fitted critics on other development seeds, supply the same prior, a fresh output directory and `--reuse`. This path validates the original prior and controller hashes and performs zero training interactions.
 
 ```bash
@@ -52,3 +48,27 @@ uv run --no-sync wr paired-routes --env scene --trained results/paired-example/s
   --reuse results/paired-example/scene --eval-offset 242 --eval-repeats 2 \
   --out results/paired-example/replay/scene --eval-workers 10
 ```
+
+## Held-out decisions
+
+Restrict execution fitting to Tasks 1–4. The normal run evaluates all tasks at reset and groups its results under `development.by_exposure`. Every requested training task counts as exposed even if its attempts end early. For a frozen replay, exposure is derived from the original training reset list. The prior and controller can still contain relevant offline play. This split tests generalization of the critic update across tasks.
+
+```bash
+uv run --no-sync wr paired-routes --env scene --trained results/paired-example/scene-prior \
+  --train-task 1 --train-task 2 --train-task 3 --train-task 4 \
+  --train-offset 5100 --train-repeats 4 --updates 40 --eval-offset 260 \
+  --eval-repeats 4 --eval-workers 12 --out results/paired-example/restricted
+uv run --no-sync wr paired-routes --env scene --trained results/paired-example/scene-prior \
+  --reuse results/paired-example/restricted --held-out-gaps --eval-offset 270 \
+  --eval-repeats 8 --eval-workers 8 --out results/paired-example/gaps
+```
+
+The second command uses only the tasks absent from the fitted run. It requires one trial per start. A dedicated random stream controls a goal-only prefix of 1 to half the action limit. After that prefix, the frozen prior proposes a plan. Select an internal span leaving at least one later instruction. Each critic ranks the original, omission and replacement with the same visible anchors. Direct pursuit drops those commitments and is reported separately. It cannot win the constrained decision. The fixed suffix is an instruction to the controller, with no guarantee it will actually visit each point.
+
+For each eligible start, `dev/*.decision.json` contains public context, scores, targets and choices saved before any branch executes. The corresponding result contains all four terminal outcomes. Only surviving prefixes enter the conditional comparison. Earlier terminations and their steps are counted separately. An empty metrics dictionary means no prefix reached the decision. `informative` counts decisions with unequal outcomes among the three anchored alternatives. `uniform` averages their outcomes within a start. A single shared noise draw cannot identify the best route for a particular start.
+
+Keep this comparison separate from initial planning. Both the context and available actions differ. To test recombination from play, separately remove whole episodes containing both target factors, check each factor still occurs in other episodes, and retrain all archive-dependent components. A task held out only from interaction fitting cannot establish that stronger result.
+
+## Position relative to earlier work
+
+[HIQL](https://arxiv.org/abs/2307.11949) learns hierarchical policies with latent states as high-level actions. [HDFlow](https://proceedings.mlr.press/v306/nandiraju26a.html) generates strategic subgoal sequences and realizes trajectories through flow. The claim to test here is narrower. Does supervision on executed edits of a whole instruction improve the selection of useful changes from play, given the same low-level policy and interaction budget? These comparisons alone establish no novelty claim.

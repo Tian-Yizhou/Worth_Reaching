@@ -28,7 +28,7 @@ uv run --no-sync pytest -m slow
 
 ## What runs today
 
-[Paired route learning](docs/paired-routes.md) connects the play model to terminal outcomes from matched training attempts. Use `wr paired-routes --help` after training a trajectory prior. The experiment compares the play critic with two fits on identical extra interactions. The incumbent option planner remains available for end-to-end comparison.
+[Paired route learning](docs/paired-routes.md) connects the play model to terminal outcomes from matched training attempts. Use `wr paired-routes --help` after training a trajectory prior. The experiment compares the play critic with two fits on identical extra interactions. The incumbent option planner remains available for end-to-end comparison. Use [held-out decisions](docs/paired-routes.md#held-out-decisions) to evaluate unseen interaction tasks at reset and after a shared history with fixed future anchors.
 
 The main planner proposes sparse latent changes. Conditional flow matching generates state keyframes for the tracker. The [unified JEPA diagnostic](docs/experiments.md#unified-world-model) shares one bidirectional predictor across goal-conditioned infilling and action-conditioned dynamics. Use `wr unified-jepa --help` for offline training and `wr unified-eval --help` to compare generation and ranking separately. The original planner remains the reference.
 

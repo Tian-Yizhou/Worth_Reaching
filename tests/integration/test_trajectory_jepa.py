@@ -335,9 +335,19 @@ def test_train_and_replay_without_reference_planner(tmp_path, monkeypatch, env):
         first = paired(correction)
         assert first["training"]["steps"] == 10
         assert first["training"]["early"] == 1
+        by_group = first["development"]["by_exposure"]
+        assert by_group["held_out"]["paired"]["tasks"] == 4
+        assert by_group["interaction_train"]["paired"]["tasks"] == 1
         second = paired(tmp_path / "recheck", "--reuse", str(correction))
         assert second["training"]["steps"] == 0
         assert first["development"] == second["development"]
+        gaps = tmp_path / "gaps"
+        result = paired(gaps, "--reuse", str(correction), "--held-out-gaps")
+        manifest = json.loads((gaps / "manifest.json").read_text())
+        assert {t for t, _ in manifest["dev_starts"]} == {2, 3, 4, 5}
+        assert result["training"]["steps"] == 0
+        assert result["development"]["early"] == 4
+        assert result["development"]["metrics"] == {}
         with pytest.raises(SystemExit) as rejected:
             paired(tmp_path / "overlap", "--train-offset", "19999")
         assert rejected.value.code == 2 and not (tmp_path / "overlap").exists()

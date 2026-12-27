@@ -31,19 +31,43 @@ def _read(path):
     return json.loads(path.read_text())
 
 
-def _collect(adapter, trained, files, jobs):
+def _choose_gap(models, history, current, goal, remaining, batch):
+    """Compare instructions with identical visible anchors. Direct is a control."""
+    scores, choices = {}, {}
+    for name, critic in models.items():
+        values = critic.score(
+            history,
+            current,
+            goal,
+            remaining,
+            [route.intermediates for route in batch.routes],
+        )
+        if not np.isfinite(values).all():
+            raise ValueError("nonfinite gap score")
+        scores[name] = values.tolist()
+        choices[name] = 1 + int(values[1:].argmax())
+    return dict(scores=scores, choices=choices)
+
+
+def _collect(adapter, trained, files, jobs, evaluate=None):
     """One shared public history per reset. Replay actions without restoring state."""
     torch.set_num_threads(1)
     entry = _read(trained / "manifest.json")
     _, _, enc = frozen_encoder(Path(entry["source"]), adapter)
     model = TrajectoryJEPA.load(trained / "trajectory.pt")
+    critics = {"play": model}
+    if evaluate is not None:
+        for name in ("absolute", "paired"):
+            critics[name] = TrajectoryJEPA.load(evaluate / f"{name}.pt")
     executor = RouteExecutor.load(files[0])
     tracker = tracker_from_weights(load_weights(files[1]))
     limit = adapter.action_limit
     env = adapter.episodes()
     try:
         for path, task, start, later in jobs:
-            key = stream_seed(entry["seed"], 610, task, start)
+            key = stream_seed(
+                entry["seed"], 610 if evaluate is None else 613, task, start
+            )
             obs, goal = env.reset(task, start)
             zgoal = enc.encode_observations(goal[None])[0]
             prefix = RouteFollower(executor, tracker, [zgoal], stream_seed(key, 1))
@@ -62,7 +86,7 @@ def _collect(adapter, trained, files, jobs):
                 if hit or done:
                     break
             row = dict(
-                split="train",
+                split="train" if evaluate is None else "dev",
                 task=task,
                 seed=start,
                 prefix_steps=len(actions),
@@ -100,6 +124,12 @@ def _collect(adapter, trained, files, jobs):
                 gap=batch.gap,
                 trial=trial,
             )
+            if evaluate is not None:
+                row.update(
+                    _choose_gap(critics, history, z[-1], zgoal, remaining, batch)
+                )
+                # Commit choices before executing any competing instruction.
+                write_json(path.with_suffix(".decision.json"), row)
             # Only pre-decision public context enters the scorer.
             runs = []
             branch = obs.copy()
@@ -171,7 +201,7 @@ def _pool(models, encoder, obs, goal, task, start, seed, trials):
     )
 
 
-def _report(paths):
+def _report(paths, fit_tasks):
     rows = []
     steps = episodes = calls = 0
     for path in paths:
@@ -203,6 +233,11 @@ def _report(paths):
         calls=calls,
         rows=rows,
         metrics=paired_stats(rows, metrics),
+        by_exposure={
+            label: paired_stats(group, metrics)
+            for label, seen in (("interaction_train", True), ("held_out", False))
+            if (group := [r for r in rows if (r["task"] in fit_tasks) == seen])
+        },
         per_task={
             str(t): paired_stats([r for r in rows if r["task"] == t], metrics)
             for t in sorted({r["task"] for r in rows})
@@ -210,19 +245,23 @@ def _report(paths):
     )
 
 
-def _train(adapter, trained, files, jobs, workers, models, updates, seed, out, started):
+def _attempts(adapter, trained, files, jobs, workers, evaluate=None):
     n = min(len(jobs), workers)
     if n == 1:
-        _collect(adapter, trained, files, jobs)
+        _collect(adapter, trained, files, jobs, evaluate)
     else:
         with ProcessPoolExecutor(n, mp_context=get_context("spawn")) as pool:
             work = [
-                pool.submit(_collect, adapter, trained, files, jobs[i::n])
+                pool.submit(_collect, adapter, trained, files, jobs[i::n], evaluate)
                 for i in range(n)
             ]
             for future in work:
                 future.result()
     records = [_read(j[0]) for j in jobs]
+    split = "train" if evaluate is None else "dev"
+    for record, (_, task, start, _) in zip(records, jobs, strict=True):
+        if (record["split"], record["task"], record["seed"]) != (split, task, start):
+            raise ValueError("unexpected interaction record")
     rows = [r for r in records if "outcomes" in r]
     cost = {k: sum(r[k] for r in records) for k in ("episodes", "steps", "calls")}
     cost.update(
@@ -231,6 +270,39 @@ def _train(adapter, trained, files, jobs, workers, models, updates, seed, out, s
         with_history=sum(bool(r["history"]) for r in rows),
         discordant=sum(len(set(r["outcomes"])) > 1 for r in rows),
     )
+    return cost, rows
+
+
+def _gap_report(cost, rows):
+    def metrics(row):
+        direct, full, skip, refill = row["outcomes"]
+        values = dict(direct=direct, full=full, skip=skip, refill=refill)
+        values.update({k: row["outcomes"][i] for k, i in row["choices"].items()})
+        # All three alternatives are executed. This is the exact expected rate
+        # of uniform selection conditional on these observations.
+        values["uniform"] = (full + skip + refill) / 3
+        return {
+            **values,
+            **{
+                "paired-" + k: values["paired"] - v
+                for k, v in values.items()
+                if k != "paired"
+            },
+        }
+
+    return dict(
+        **cost,
+        informative=sum(len(set(r["outcomes"][1:])) > 1 for r in rows),
+        metrics=paired_stats(rows, metrics),
+        per_task={
+            str(t): paired_stats([r for r in rows if r["task"] == t], metrics)
+            for t in sorted({r["task"] for r in rows})
+        },
+    )
+
+
+def _train(adapter, trained, files, jobs, workers, models, updates, seed, out, started):
+    cost, rows = _attempts(adapter, trained, files, jobs, workers)
     for name in ("absolute", "paired"):
         model = deepcopy(models["play"])
         fit_outcomes(
@@ -260,6 +332,7 @@ def run(
     workers: int,
     train_tasks: tuple[int, ...],
     reuse: Path | None = None,
+    held_out_gaps: bool = False,
 ) -> dict:
     started = monotonic()
     if (
@@ -293,6 +366,7 @@ def run(
     for path in (checkpoint, *files):
         with path.open("rb") as f:
             hashes[str(path)] = hashlib.file_digest(f, "sha256").hexdigest()
+    fit_tasks = sorted(train_tasks)
     if reuse is not None:
         previous = _read(reuse / "manifest.json")
         if (
@@ -301,10 +375,18 @@ def run(
             or previous["training_manifest"] != entry
         ):
             raise ValueError("paired checkpoints require the same prior and controller")
+        fit_tasks = sorted({t for t, _, _ in previous["train_starts"]})
+        if not fit_tasks or not set(fit_tasks) <= set(adapter.tasks):
+            raise ValueError("missing or invalid interaction training tasks")
         for name in ("absolute", "paired"):
             path = reuse / f"{name}.pt"
             with path.open("rb") as f:
                 hashes[str(path)] = hashlib.file_digest(f, "sha256").hexdigest()
+    held_out = sorted(set(adapter.tasks) - set(fit_tasks))
+    if held_out_gaps and (reuse is None or not held_out or trials != 1):
+        raise ValueError(
+            "held-out gaps require --reuse, a held-out task and one trial per reset"
+        )
     out.mkdir(parents=True, exist_ok=False)
     first = adapter.first_seed("train") + train_offset
     jobs = [
@@ -312,14 +394,20 @@ def run(
         for t in train_tasks
         for i in range(train_repeats)
     ]
-    dev = [(t, s + offset) for t, s in adapter.starts("dev", repeats)]
+    dev = [
+        (t, s + offset)
+        for t, s in adapter.starts("dev", repeats)
+        if not held_out_gaps or t in held_out
+    ]
     write_json(
         out / "manifest.json",
         dict(
-            schema="paired_routes_v1",
+            schema="held_out_gaps_v1" if held_out_gaps else "paired_routes_v1",
             trained=str(trained),
             training_manifest=entry,
             hashes=hashes,
+            interaction_tasks=fit_tasks,
+            held_out_tasks=held_out,
             train_starts=[j[1:] for j in jobs] if reuse is None else [],
             reuse=str(reuse) if reuse is not None else None,
             dev_starts=dev,
@@ -331,6 +419,17 @@ def run(
             versions={k: version(k) for k in ("torch", "ogbench", "mujoco")},
         ),
     )
+    if held_out_gaps:
+        (out / "dev").mkdir()
+        jobs = [(out / "dev" / f"task-{t}-{s}.json", t, s, True) for t, s in dev]
+        cost, rows = _attempts(adapter, trained, files, jobs, workers, evaluate=reuse)
+        result = dict(
+            training=dict(episodes=0, steps=0, calls=0, source=str(reuse)),
+            development=_gap_report(cost, rows),
+            seconds=monotonic() - started,
+        )
+        write_json(out / "summary.json", result)
+        return result
     models = {"play": TrajectoryJEPA.load(checkpoint)}
     seed = entry["seed"]
     if reuse is None:
@@ -360,7 +459,9 @@ def run(
         env.close()
     execute_routes(adapter, files, jobs, workers)
     result = dict(
-        training=cost, development=_report(paths), seconds=monotonic() - started
+        training=cost,
+        development=_report(paths, fit_tasks),
+        seconds=monotonic() - started,
     )
     write_json(out / "summary.json", result)
     return result
