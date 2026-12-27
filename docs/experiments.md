@@ -336,6 +336,27 @@ Use the matching trained directory for `--env cube-double`. Each task gets `--ev
 - **Cost.** With seven available slots, the pool contains N = 1 + 7 × draws routes. Each start costs N × screen + (N + 2) × trials episodes. One draw per length gives eight candidates and eighteen episodes at the settings above. The default two draws give fifteen candidates. Use multiple screening and evaluation draws for stronger comparisons.
 - **Records.** Read the checkpoint hashes and protocol in `manifest.json`. Each task/start directory contains `pool.json` (direct first, then generated candidates, then reversed and resampled controls), `route-I.json` with outcomes, steps and keyframe calls, and `paired.json` with selected indices and effects. `summary.json` separates interaction counts, task means and paired contrasts. Intervals resample starts within tasks conditional on the checkpoint and realized controller draws. Few starts can give degenerate intervals. Keep different training seeds separate.
 
+## Sparse completion
+
+Compare three [training target choices](architecture.md#sparse-completion) with a common frozen source and identical random streams. Use fresh output directories. Each run performs `--updates` endpoint updates followed by the same number of ordinary trajectory updates.
+
+```bash
+for env in scene cube-double; do
+  for mode in predictive random full; do
+    uv run --no-sync wr trajectory-jepa --env "$env" \
+      --source "results/reach-abstract/$env-7" --out "results/sparse-$env-$mode" \
+      --episodes 32 --windows 8192 --updates 500 --batch-size 64 --seed 7 \
+      --change-targets "$mode"
+  done
+done
+```
+
+`predictive` uses the selected sequence. `random` samples uniformly without replacement at the selected count in each window and preserves order. `full` keeps all sampled pre-hit candidates. All three disable value guidance. Omit `--change-targets` for the original training procedure. Use `--reuse` alone to replay an existing checkpoint.
+
+- `selector.pt` is a snapshot before gap training. Use `trajectory.pt` for deployment and [fixed-instruction evaluation](#test-route-ranking-and-candidate-coverage).
+- `train-changes.npz` and `val-changes.npz` contain archive row indices and the three masks on successful hindsight windows. Apply each mask to `middle` to recover the original rows. The validation masks serve only for analysis.
+- `summary.json` reports endpoint errors and counts in `selection`. Check full against empty before interpreting compression. The predictive and random arms both use the endpoint to choose the count. Compare actual success with the same conditional flow controller, goal-only instruction, action budget and controller draws. Matching counts in training does not force equal route lengths at inference.
+
 ## Unified world model
 
 Use the same frozen source as the [trajectory model](#train-and-evaluate-trajectory-jepa) and a fitted reference checkpoint. [Learning objective and assumptions](architecture.md#unified-world-model-experiment)

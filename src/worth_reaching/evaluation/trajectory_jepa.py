@@ -19,6 +19,7 @@ from worth_reaching.models.continuous_completion import FrozenEncoder
 from worth_reaching.models.realization import tracker_from_weights
 from worth_reaching.models.route_executor import RouteExecutor
 from worth_reaching.models.same import Same
+from worth_reaching.models.sparse_completion import DRAWS, prepare_targets
 from worth_reaching.models.training import load_weights, stream_seed
 from worth_reaching.models.trajectory_jepa import Table, TrajectoryJEPA, fit
 from worth_reaching.planning.trajectory_jepa import TrajectoryPolicy
@@ -135,6 +136,7 @@ def run(
     tasks: tuple[int, ...],
     reuse: Path | None = None,
     offset: int = 0,
+    change_targets: str | None = None,
 ) -> dict:
     started = monotonic()
     if (
@@ -143,6 +145,12 @@ def run(
         or repeats + offset > adapter.first_seed("train") - adapter.first_seed("dev")
     ):
         raise ValueError("invalid training size or development repeats")
+    if change_targets is not None and (
+        change_targets not in ("predictive", "random", "full")
+        or guided
+        or reuse is not None
+    ):
+        raise ValueError("change targets require a fresh run without value guidance")
     if out.exists() and any(out.iterdir()):
         raise ValueError("use a fresh output directory")
     out.mkdir(exist_ok=True, parents=True)
@@ -178,6 +186,13 @@ def run(
         entry.update(
             train=train.fingerprint, val=val.fingerprint, initialization_seed=seed
         )
+        if change_targets:
+            entry["selection"] = dict(
+                mode=change_targets,
+                draws=DRAWS,
+                updates=updates,
+                seed=stream_seed(seed, 4),
+            )
         write_json(out / "manifest.json", entry)
         play = Play.encode(train, encoder, same, episodes)
         held = Play.encode(val, encoder, same, min(len(val.ends), episodes))
@@ -193,10 +208,23 @@ def run(
             )
             return Table(data, rows, model)
 
+        training = table(play, windows, 1)
+        validation = table(held, min(2048, windows), 2)
+        if change_targets:
+            result["selection"] = prepare_targets(
+                model,
+                training,
+                validation,
+                mode=change_targets,
+                updates=updates,
+                batch_size=batch_size,
+                seed=entry["selection"]["seed"],
+                out=out,
+            )
         result["offline"] = fit(
             model,
-            table(play, windows, 1),
-            table(held, min(2048, windows), 2),
+            training,
+            validation,
             updates=updates,
             batch_size=batch_size,
             seed=stream_seed(seed, 3),

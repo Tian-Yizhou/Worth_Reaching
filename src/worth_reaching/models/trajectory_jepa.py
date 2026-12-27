@@ -53,6 +53,7 @@ class Table:
         self.actions = torch.as_tensor(play.actions, device=device, dtype=torch.float32)
         self.rows = {k: torch.as_tensor(v, device=device) for k, v in indices.items()}
         self.positive = torch.where(self.rows["hindsight"] & self.rows["hit"])[0]
+        self.completion_keep: Tensor | None = None
         if not len(self.positive):
             raise ValueError("no successful hindsight windows")
 
@@ -75,6 +76,8 @@ class Table:
             # outcome-dependent padding would leak its binary target.
             valid = valid & (r["middle"] < r["first"][:, None])
         points = self.z[r["middle"].clamp_min(0)].masked_fill(~valid[..., None], 0)
+        if completion and self.completion_keep is not None:
+            points, valid = _pack(points, valid & self.completion_keep[idx])
         return Examples(ctx, points, valid, r["hit"], r["hindsight"])
 
 

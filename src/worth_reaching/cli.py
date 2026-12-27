@@ -236,7 +236,8 @@ def _trajectory(args: argparse.Namespace) -> dict:
         updates=args.updates,
         batch_size=args.batch_size,
         seed=args.seed,
-        guided=not args.imitation_only,
+        guided=not (args.imitation_only or args.change_targets),
+        change_targets=args.change_targets,
         offset=args.eval_offset,
         draws=args.draws,
         repeats=args.eval_repeats,
@@ -555,7 +556,13 @@ def main() -> None:
     trajectory.add_argument(
         "--reuse", type=Path, help="Load a fitted trajectory model for evaluation"
     )
-    trajectory.add_argument(
+    targets = trajectory.add_mutually_exclusive_group()
+    targets.add_argument(
+        "--change-targets",
+        choices=("predictive", "random", "full"),
+        help="Pretrain on hidden endpoints and imitate the selected changes, a length-matched random subset or all candidates",
+    )
+    targets.add_argument(
         "--imitation-only",
         action="store_true",
         help="Disable value-guided training of the proposal",

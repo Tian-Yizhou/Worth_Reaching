@@ -30,6 +30,8 @@ uv run --no-sync pytest -m slow
 
 The main planner proposes sparse latent changes. Conditional flow matching generates state keyframes for the tracker. The [unified JEPA diagnostic](docs/experiments.md#unified-world-model) shares one bidirectional predictor across goal-conditioned infilling and action-conditioned dynamics. Use `wr unified-jepa --help` for offline training and `wr unified-eval --help` to compare generation and ranking separately. The original planner remains the reference.
 
+The [sparse completion experiment](docs/experiments.md#sparse-completion) asks which changes help predict a hidden endpoint. Use `wr trajectory-jepa --change-targets predictive` with a frozen source. Compare with `random` at the same retained lengths and `full` with every sampled candidate. This opt-in study leaves the reference planner unchanged.
+
 Run [trajectory JEPA](docs/experiments.md#train-and-evaluate-trajectory-jepa) with a frozen encoder and route executor. The model accepts latent states, public actions and the remaining fraction of the task budget.
 
 ```python

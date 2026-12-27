@@ -18,6 +18,12 @@ Train on unsegmented play. Condition a predictor with access to both sides of th
 
 **Decision.** Compare prediction errors under history, suffix and goal swaps. Check the critic on held-out episodes and compare guided training to imitation with matched critic weights. Require execution evidence before concluding that the model ignores play. Retain [paired deletion](docs/experiments.md#paired-route-deletion) as a diagnostic for the reference planner. Treat any extra environment supervision as a separate experiment.
 
+### Which changes should become targets?
+
+[Endpoint prediction](docs/architecture.md#sparse-completion) tests whether a small subset of changes explains the end of a play window. Compare it with all candidates and a random subset of the same length. A transient prerequisite can vanish from the final state. If every demonstration contains it, the data can be consistent with both a necessary step and an incidental one.
+
+**Next check.** Separate hidden events from events that never occurred. Use naturally varying play and the outcomes actually observed. Test whether genuine ordered sequences predict held-out outcomes better than matched order swaps, including contexts in which the preferred continuation changes. Treat a synthetic edit as an evaluation query. It has no observed outcome until executed. Require the same executor and paired terminal effects for claims about useful instructions.
+
 ## 3. Plan over variable-length routes
 
 First [check ranking and candidate coverage](docs/experiments.md#test-route-ranking-and-candidate-coverage) on a frozen candidate pool including direct pursuit. Then vary generation with scorer and compute held fixed. Compare with the reachability baseline and equal-length random routes. Test goal swaps and changes in remaining budget. A later planner may replan, but initial deletion measurements must use a common continuation rule.

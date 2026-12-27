@@ -14,6 +14,11 @@ torch = pytest.importorskip("torch")
 
 from worth_reaching import cli  # noqa: E402
 from worth_reaching.data.play import SLOTS, Play, history_rows  # noqa: E402
+from worth_reaching.models.sparse_completion import (  # noqa: E402
+    predict_endpoint,
+    prepare_targets,
+    select_changes,
+)
 from worth_reaching.models.trajectory_jepa import Table, TrajectoryJEPA, fit  # noqa: E402
 
 
@@ -69,6 +74,50 @@ def test_masked_targets_and_gap_length_are_private():
             c, y, torch.arange(SLOTS)[None] < 2, torch.zeros_like(hidden), left
         ),
     )
+
+
+def test_endpoint_is_hidden_and_selection_preserves_only_observed_changes(tmp_path):
+    model, play = _model(), _play()
+    rows = play.sample(128, 5, _success, 8)
+    train, val = (Table(play, rows, model) for _ in range(2))
+    ix = train.positive
+    b = train.get(ix, completion=True)
+    before = train.get(ix)
+    blank = torch.zeros_like(b.valid)
+    hidden_goal = b._replace(context=b.context._replace(goal=b.context.goal + 99))
+    torch.testing.assert_close(
+        predict_endpoint(model, b, b.valid),
+        predict_endpoint(model, hidden_goal, b.valid),
+    )
+    torch.testing.assert_close(
+        predict_endpoint(model, b, blank),
+        predict_endpoint(model, b._replace(points=b.points + 10), blank),
+    )
+    # When no evidence already predicts the target perfectly, retain nothing.
+    exact = b._replace(
+        context=b.context._replace(goal=predict_endpoint(model, b, blank))
+    )
+    selected, control = select_changes(model, exact, torch.Generator().manual_seed(1))
+    assert not selected.any() and not control.any()
+    prepare_targets(
+        model,
+        train,
+        val,
+        mode="predictive",
+        updates=2,
+        batch_size=8,
+        seed=3,
+        out=tmp_path,
+    )
+    with np.load(tmp_path / "train-changes.npz") as saved:
+        mask = torch.from_numpy(saved["predictive"])
+        random = torch.from_numpy(saved["random"])
+    assert not ((mask | random) & ~b.valid).any()
+    assert torch.equal(mask.sum(1), random.sum(1))
+    packed = train.get(ix, completion=True)
+    torch.testing.assert_close(packed.points[packed.valid], b.points[mask])
+    torch.testing.assert_close(train.get(ix), before)
+    torch.testing.assert_close(val.get(ix, completion=True), b)
 
 
 def test_completion_keeps_anchors_and_compares_whole_routes():
@@ -222,7 +271,10 @@ def test_train_and_replay_without_reference_planner(tmp_path, monkeypatch, env):
         "2",
         "--batch-size",
         "8",
+        *(["--change-targets", "random"] if env == "scene" else []),
     )
+    if env == "scene":
+        assert train["selection"]["train"]["windows"] > 0
     assert train["training_environment_steps"] == 0
     assert np.isfinite(train["offline"]["final"]["brier"])
     run(replay, "--reuse", str(model), "--task", "1", "--eval-repeats", "1")
