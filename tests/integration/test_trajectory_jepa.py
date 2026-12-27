@@ -284,3 +284,60 @@ def test_train_and_replay_without_reference_planner(tmp_path, monkeypatch, env):
     assert all(
         1 <= record[arm]["steps"] <= task.action_limit for arm in ("direct", "planned")
     )
+
+    if env == "cube-double":
+        # Exercise training, prefix termination and replay on cheap two-step resets.
+        class ShortEpisodes:
+            def reset(self, task, seed):
+                self.steps = 0
+                return mean.copy(), scale.copy()
+
+            def step(self, action):
+                self.steps += 1
+                return mean.copy(), False, self.steps == 2
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(type(task), "episodes", lambda self: ShortEpisodes())
+
+        def paired(out, *extra):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "wr",
+                    "paired-routes",
+                    "--env",
+                    env,
+                    "--data-dir",
+                    str(tmp_path),
+                    "--trained",
+                    str(model),
+                    "--out",
+                    str(out),
+                    "--train-task",
+                    "1",
+                    "--train-repeats",
+                    "2",
+                    "--updates",
+                    "1",
+                    "--eval-repeats",
+                    "1",
+                    *extra,
+                ],
+            )
+            with patch.dict(os.environ):
+                cli.main()
+            return json.loads((out / "summary.json").read_text())
+
+        correction = tmp_path / "correction"
+        first = paired(correction)
+        assert first["training"]["steps"] == 10
+        assert first["training"]["early"] == 1
+        second = paired(tmp_path / "recheck", "--reuse", str(correction))
+        assert second["training"]["steps"] == 0
+        assert first["development"] == second["development"]
+        with pytest.raises(SystemExit) as rejected:
+            paired(tmp_path / "overlap", "--train-offset", "19999")
+        assert rejected.value.code == 2 and not (tmp_path / "overlap").exists()

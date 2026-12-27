@@ -2,6 +2,10 @@
 
 [Research plan](../PLAN.md) · [Environment boundary](experiment_env.md) · [Reference networks](model_architecture.md)
 
+## Whole-route learning from execution
+
+[Paired route learning](paired-routes.md) keeps the generator and controller below fixed. It trains the existing joint critic on the terminal effects of alternative instructions under matched training histories, including omissions and replacements with a shared suffix. Its scores apply to fixed instructions. Revising the high-level plan mid-episode changes the continuation policy and requires a separate comparison.
+
 ## Trajectory completion
 
 [Training and replay](experiments.md#train-and-evaluate-trajectory-jepa) · [Model](../src/worth_reaching/models/trajectory_jepa.py) · [Controller](../src/worth_reaching/planning/trajectory_jepa.py)

@@ -345,6 +345,7 @@ def run(
     split: str,
     tasks: tuple[int, ...],
     repeats: int,
+    offset: int = 0,
     workers: int = 1,
     trained: Path | None = None,
     offline_from: Path | None = None,
@@ -370,6 +371,12 @@ def run(
     the path model with a realization model and tracker in the state space, trained
     here, taken from its `source`, or kept from the reused run.
     """
+    if offset and (
+        split != "dev"
+        or offset < 0
+        or offset + repeats > adapter.first_seed("train") - adapter.first_seed("dev")
+    ):
+        raise ValueError("offset must stay within development resets")
     train_tasks = tasks if train_tasks is None else train_tasks
     if sum(run is not None for run in (trained, offline_from, online_from)) > 1:
         raise ValueError(
@@ -627,7 +634,7 @@ def run(
         )
         seeds = sorted({seed for _, seed in starts})
     else:
-        start_seed = adapter.first_seed(split)
+        start_seed = adapter.first_seed(split) + offset
         seeds = list(range(start_seed, start_seed + repeats))
         starts = [(task, seed) for task in tasks for seed in seeds]
     write_json(

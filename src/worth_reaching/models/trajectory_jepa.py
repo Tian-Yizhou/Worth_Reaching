@@ -310,6 +310,19 @@ class TrajectoryJEPA(nn.Module):
         )
         return ctx
 
+    def route_inputs(self, history, current, goal, remaining, alternatives):
+        """Pack complete instructions identically for execution learning and scoring."""
+        if not alternatives or any(len(r) > SLOTS for r in alternatives):
+            raise ValueError("expected one or more routes within capacity")
+        ctx = self._context(history, current, goal, remaining).repeat(len(alternatives))
+        x = self.mean.new_zeros(len(alternatives), SLOTS, len(self.mean))
+        valid = torch.zeros(x.shape[:2], device=x.device, dtype=torch.bool)
+        for i, route in enumerate(alternatives):
+            if route:
+                x[i, : len(route)] = self.normalize(x.new_tensor(np.stack(route)))
+                valid[i, : len(route)] = True
+        return ctx, x, valid
+
     @torch.no_grad()
     def score(
         self,
@@ -320,15 +333,9 @@ class TrajectoryJEPA(nn.Module):
         alternatives: list[tuple[np.ndarray, ...]],
     ) -> np.ndarray:
         """Score complete ordered alternatives, including () for direct pursuit."""
-        if not alternatives or any(len(r) > SLOTS for r in alternatives):
-            raise ValueError("expected one or more routes within capacity")
-        ctx = self._context(history, current, goal, remaining).repeat(len(alternatives))
-        x = self.mean.new_zeros(len(alternatives), SLOTS, len(self.mean))
-        valid = torch.zeros(x.shape[:2], device=x.device, dtype=torch.bool)
-        for i, route in enumerate(alternatives):
-            if route:
-                x[i, : len(route)] = self.normalize(x.new_tensor(np.stack(route)))
-                valid[i, : len(route)] = True
+        ctx, x, valid = self.route_inputs(
+            history, current, goal, remaining, alternatives
+        )
         return self.logits(ctx, x, valid).sigmoid().cpu().numpy()
 
     @torch.no_grad()

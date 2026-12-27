@@ -104,6 +104,7 @@ def _scene_options(args: argparse.Namespace) -> dict[str, object]:
         args.out,
         SceneOptionConfig(**settings(args)),
         split=args.eval_split,
+        offset=args.eval_offset,
         tasks=tuple(dict.fromkeys(args.task or (2, 3, 4, 5))),
         repeats=args.eval_repeats,
         workers=args.eval_workers,
@@ -203,6 +204,26 @@ def _unified(args: argparse.Namespace) -> dict:
         updates=args.updates,
         batch_size=args.batch_size,
         seed=args.seed,
+    )
+
+
+def _paired_routes(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.paired_routes import run
+
+    task = _task(args)
+    return run(
+        args.trained,
+        args.out,
+        task,
+        reuse=args.reuse,
+        train_tasks=tuple(args.train_task or task.tasks),
+        train_offset=args.train_offset,
+        train_repeats=args.train_repeats,
+        updates=args.updates,
+        offset=args.eval_offset,
+        repeats=args.eval_repeats,
+        trials=args.trials,
+        workers=args.eval_workers,
     )
 
 
@@ -397,6 +418,12 @@ def main() -> None:
         default="dev",
         help="train: the last online round's training resets of each task",
     )
+    scene_options.add_argument(
+        "--eval-offset",
+        type=int,
+        default=0,
+        help="Skip development reset seeds for matched comparisons",
+    )
     scene_options.add_argument("--eval-repeats", type=int, default=20)
     scene_options.add_argument("--eval-workers", type=int, default=1)
     scene_options.add_argument(
@@ -529,6 +556,32 @@ def main() -> None:
     ]:
         unified.add_argument("--" + name, type=int, default=default)
     unified.set_defaults(run=_unified, extra="ogbench")
+    paired = commands.add_parser(
+        "paired-routes",
+        help="Fit a whole-route critic on paired training attempts and evaluate on development resets",
+    )
+    paired.add_argument("--trained", type=Path, required=True)
+    paired.add_argument(
+        "--reuse",
+        type=Path,
+        help="Evaluate a fitted paired-routes run without training",
+    )
+    paired.add_argument("--out", type=Path, required=True)
+    paired.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    paired.add_argument("--train-task", type=int, choices=TASKS, action="append")
+    for name, default in [
+        ("train-offset", 5000),
+        ("train-repeats", 4),
+        ("updates", 40),
+        ("eval-offset", 240),
+        ("eval-repeats", 2),
+        ("trials", 1),
+        ("eval-workers", 1),
+    ]:
+        paired.add_argument("--" + name, type=int, default=default)
+    paired.set_defaults(run=_paired_routes, extra="ogbench")
     transfer = commands.add_parser(
         "transfer-eval",
         help="Compare transferred changes and JEPA completion with a frozen controller",
@@ -615,6 +668,7 @@ def main() -> None:
         trajectory,
         unified,
         compare,
+        paired,
         transfer,
         ranking,
         deletion,
