@@ -2,6 +2,22 @@
 
 [Research plan](../PLAN.md) · [Environment boundary](experiment_env.md) · [Reference networks](model_architecture.md)
 
+## Region graph
+
+[Model](../src/worth_reaching/models/region_graph.py) · [Planner](../src/worth_reaching/planning/region_graph.py) · [Run](../src/worth_reaching/evaluation/region_graph.py) · `wr region-graph --help`
+
+The planner learns from play which events are needed, and in what order. It does not imitate what one demonstration happened to do. It has four learned parts and a planner, none labelled by hand:
+
+1. **Regions.** A region is a set of real states that the task's success test cannot tell apart, for example "lock open" with the arm anywhere. `RegionTest` learns this equivalence on pairs of frozen abstract latents. The success test labels demonstration pairs in training only.
+2. **Region sequences.** Each demonstration becomes its first row followed by its settled key changes (`Same`), with any change the region test cannot tell from the last kept node merged. Play that changes nothing the success test reads, such as moving the arm, leaves no node.
+3. **Edges.** `EdgeTest` learns which region can directly follow which. Positives are consecutive nodes of any demonstration; negatives are random pairs of nodes.
+4. **Hops.** `HopValue` V(z, g) = -(1 - γ^h)/(1 - γ) learns the fewest region changes h from a region to a goal, by value iteration over the learned graph. Each backup takes the best of three successors, each counted only if the edge test says it directly follows: the demonstration's own next node, the goal itself, and a fixed-size random sample of nodes from all demonstrations. A detour taken in one demonstration is skipped when a node from another demonstration bypasses it. A change that every demonstration needed is kept, because no edge bypasses it. Training never enumerates pairs of regions.
+5. **Chain.** From the current region, take a node of any demonstration that directly follows (edge test), lies in another region, and is closest to the goal. Repeat until the goal itself directly follows. A node that does not bring the goal at least half a change closer is never taken. When the goal directly follows, or no successor helps, the executor pursues the goal alone. The chain and the goal go to the frozen route executor. The planner decides again on reaching the next node, or when the next target is two changes away. Passing states, such as a cube held in the air, are not regions of the graph and do not trigger a replan.
+
+**Region-mates across demonstrations.** A model fitted only on pairs from one demonstration learns "from my demonstration" instead of "in my region". Within one demonstration, everything the success test ignores (the arm, a cube's yaw) is also nearly unchanged, so it becomes a shortcut. In Cube Double this cut cross-demonstration recall of the region test to 0.49, and of the edge test on pairs differing in one cube to 0.01. `region_mates` therefore finds, for sampled rows and for every node, rows of *other* demonstrations in the same region, using the same success test on demonstration states. These region-mates add cross-demonstration positives to the region test, swap one end of edge positives, and replace half of the hop value's goals. With them, the Cube Double recalls became 0.998 and 0.65, and the estimated hops between cross-demonstration nodes that differ in one or two cubes became 1.2 and 3.1. Without them the estimates were 11 and 12.
+
+Monte Carlo reach labels from one demonstration cannot do this. The goal is wherever that demonstration went, so every observed route counts as a success, and points from other demonstrations look unreachable. Value iteration over a shared region graph stitches demonstrations together and measures necessity instead of habit. Executor precision, such as placing a cube within 4 cm, belongs to the executor, which can be replaced without changing the planner.
+
 ## Whole-route learning from execution
 
 [Paired route learning](paired-routes.md) keeps the generator and controller below fixed. It trains the existing joint critic on the terminal effects of alternative instructions under matched training histories, including omissions and replacements with a shared suffix. Its scores apply to fixed instructions. Revising the high-level plan mid-episode changes the continuation policy and requires a separate comparison.

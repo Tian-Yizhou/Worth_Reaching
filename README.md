@@ -28,6 +28,8 @@ uv run --no-sync pytest -m slow
 
 ## What runs today
 
+The [region graph](docs/architecture.md#region-graph) learns from play which events a goal needs, and in what order. It learns which states are the same for success (regions), which region can directly follow which (edges), and the fewest region changes to a goal (value iteration over the graph). The edges stitch together all demonstrations, so play that never helps success drops out of the chain. The chain goes to the frozen route executor. `wr region-graph --source results/reach-abstract/<env>-7 --env <env> --out DIR --eval-repeats 12` trains in under an hour on one GPU and compares the chain with goal-only execution under the same executor. The `direct` arm hands the executor the goal alone.
+
 [Paired route learning](docs/paired-routes.md) connects the play model to terminal outcomes from matched training attempts. Use `wr paired-routes --help` after training a trajectory prior. The experiment compares the play critic with two fits on identical extra interactions. The incumbent option planner remains available for end-to-end comparison. Use [held-out decisions](docs/paired-routes.md#held-out-decisions) to evaluate unseen interaction tasks at reset and after a shared history with fixed future anchors.
 
 The main planner proposes sparse latent changes. Conditional flow matching generates state keyframes for the tracker. The [unified JEPA diagnostic](docs/experiments.md#unified-world-model) shares one bidirectional predictor across goal-conditioned infilling and action-conditioned dynamics. Use `wr unified-jepa --help` for offline training and `wr unified-eval --help` to compare generation and ranking separately. The original planner remains the reference.

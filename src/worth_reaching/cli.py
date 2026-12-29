@@ -283,6 +283,25 @@ def _trajectory(args: argparse.Namespace) -> dict:
     )
 
 
+def _region_graph(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.region_graph import run
+
+    return run(
+        args.source,
+        args.out,
+        _task(args),
+        episodes=args.episodes,
+        region_updates=args.region_updates,
+        hop_updates=args.hop_updates,
+        seed=args.seed,
+        repeats=args.eval_repeats,
+        offset=args.eval_offset,
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        workers=args.eval_workers,
+        reuse=args.reuse,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="wr",
@@ -670,7 +689,34 @@ def main() -> None:
     ]:
         trajectory.add_argument("--" + name, type=int, default=default)
     trajectory.set_defaults(run=_trajectory, extra="ogbench")
+    region = commands.add_parser(
+        "region-graph",
+        help="Learn key regions and their direct successions from play; plan chains on that graph",
+    )
+    region.add_argument(
+        "--source", type=Path, required=True, help="Frozen offline/ and route/ runs"
+    )
+    region.add_argument("--out", type=Path, required=True)
+    region.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    region.add_argument("--task", type=int, choices=TASKS, action="append")
+    region.add_argument(
+        "--reuse", type=Path, help="Evaluate a fitted region-graph run without training"
+    )
+    for name, default in [
+        ("episodes", 1000),
+        ("region-updates", 20000),
+        ("hop-updates", 50000),
+        ("eval-repeats", 0),
+        ("eval-offset", 0),
+        ("eval-workers", 8),
+        ("seed", 7),
+    ]:
+        region.add_argument("--" + name, type=int, default=default)
+    region.set_defaults(run=_region_graph, extra="ogbench")
     for command in (
+        region,
         trajectory,
         unified,
         compare,

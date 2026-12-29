@@ -4,7 +4,7 @@
 
 > 如何让一个世界模型从无结构的玩耍轨迹中，自主学习任务的关键变化，并根据历史、当前状态、未来计划和最终目标，生成最有可能完成任务的中间过程。
 
-Learn goal-conditioned masked trajectory completion and evaluate whole plans jointly. Preserve direct pursuit and useful detours as alternatives. Treat deletion as an evaluation tool. Keep the method independent of task-specific milestones, pairwise edge labels and products of local success scores.
+Subgoals and their relations are learned from data. A subgoal is a region of the latent space made of many real states, for example "lock open" with the arm anywhere. Do not define subgoals, reaching tests or labels by hand. Do not enumerate pairs of candidate subgoals exhaustively. A transition or reachability structure that the model learns from demonstrations is allowed. Preserve direct pursuit and useful detours as alternatives. Treat deletion as an evaluation tool. The planner is the contribution; the executor can be replaced.
 
 Read [README.md](README.md), [PLAN.md](PLAN.md) and [CONTRIBUTING.md](CONTRIBUTING.md) at the start of work. On the server, read the local `docs/status.md` first: it summarizes the method, the code map, the current results, the runs kept in `results/` and the next steps. Consult the [architecture](docs/architecture.md) before changing interfaces and the team's local research protocol at `local-file/research_idea/research-protocol.md` before changing a baseline, training signal or metric.
 
