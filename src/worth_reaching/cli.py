@@ -299,6 +299,27 @@ def _region_graph(args: argparse.Namespace) -> dict:
         tasks=tuple(dict.fromkeys(args.task or TASKS)),
         workers=args.eval_workers,
         reuse=args.reuse,
+        arms=tuple(args.arm) if args.arm else None,
+    )
+
+
+def _region_trials(args: argparse.Namespace) -> dict:
+    from worth_reaching.evaluation.region_trials import run
+
+    return run(
+        args.source,
+        args.graph,
+        args.out,
+        _task(args),
+        rounds=args.rounds,
+        trial_repeats=args.trial_repeats,
+        explore=args.explore,
+        updates=args.updates,
+        repeats=args.eval_repeats,
+        offset=args.eval_offset,
+        tasks=tuple(dict.fromkeys(args.task or TASKS)),
+        workers=args.workers,
+        seed=args.seed,
     )
 
 
@@ -704,6 +725,12 @@ def main() -> None:
     region.add_argument(
         "--reuse", type=Path, help="Evaluate a fitted region-graph run without training"
     )
+    region.add_argument(
+        "--arm",
+        action="append",
+        choices=("direct", "graph", "time", "time-soft", "observed"),
+        help="Arms to evaluate (default: direct, graph, time)",
+    )
     for name, default in [
         ("episodes", 1000),
         ("region-updates", 20000),
@@ -715,7 +742,37 @@ def main() -> None:
     ]:
         region.add_argument("--" + name, type=int, default=default)
     region.set_defaults(run=_region_graph, extra="ogbench")
+    trials = commands.add_parser(
+        "region-trials",
+        help="Learn each next target's contribution to final success from executor trials",
+    )
+    trials.add_argument(
+        "--source", type=Path, required=True, help="Frozen offline/ and route/ runs"
+    )
+    trials.add_argument(
+        "--graph", type=Path, required=True, help="A fitted region-graph run"
+    )
+    trials.add_argument("--out", type=Path, required=True)
+    trials.add_argument(
+        "--data-dir", type=Path, default=Path("results/datasets/ogbench")
+    )
+    trials.add_argument("--task", type=int, choices=TASKS, action="append")
+    trials.add_argument(
+        "--explore", type=float, default=0.2, help="Share of exploring decisions"
+    )
+    for name, default in [
+        ("rounds", 2),
+        ("trial-repeats", 40),
+        ("updates", 1500),
+        ("eval-repeats", 0),
+        ("eval-offset", 0),
+        ("workers", 8),
+        ("seed", 7),
+    ]:
+        trials.add_argument("--" + name, type=int, default=default)
+    trials.set_defaults(run=_region_trials, extra="ogbench")
     for command in (
+        trials,
         region,
         trajectory,
         unified,

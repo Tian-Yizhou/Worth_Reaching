@@ -119,3 +119,114 @@ def test_region_mates_come_from_other_demonstrations_in_the_same_region():
     r = np.broadcast_to(rows[:, None], mates.shape)[found]
     m = mates[found]
     assert _success(obs[m], obs[r]).all() and (episode[m] != episode[r]).all()
+
+
+def _choices(planner, starts, goal):
+    """Every option at each start, with its features."""
+    rows = []
+    for z in starts:
+        to_goal = planner.value.hops(planner.graph.pool, goal[None])
+        here = float(planner.value.hops(z[None], goal[None])[0])
+        latents, f = planner._options(z, goal, to_goal, here, [z])
+        for n, fi in zip(latents, f):
+            rows.append((z, n, fi))
+    return rows
+
+
+@pytest.mark.parametrize("helps", ["detour", "direct"])
+def test_success_planner_follows_learned_contribution_not_hops(fitted, helps):
+    from worth_reaching.models.success_value import fit_success
+    from worth_reaching.planning.region_graph import SuccessPlanner
+
+    obs, _, test, edge, _, graph, value = fitted
+    hop = RegionGraphPlanner(edge, value, obs[graph.rows], test)
+    planner = SuccessPlanner(hop)
+    rng = np.random.default_rng(0)
+    goal = np.array([0, 1, 0.0], np.float32)
+    starts = [np.array([0, 0, a], np.float32) for a in rng.normal(size=40)]
+    rows = _choices(planner, starts, goal)
+    is_goal = np.array([np.allclose(n, goal) for _, n, _ in rows])
+    y = is_goal if helps == "direct" else ~is_goal
+    samples = dict(
+        z=np.stack([r[0] for r in rows]),
+        n=np.stack([r[1] for r in rows]),
+        g=np.repeat(goal[None], len(rows), 0),
+        b=np.full(len(rows), 0.8, np.float32),
+        f=np.stack([r[2] for r in rows]),
+        y=y.astype(np.float32),
+        episode=np.arange(len(rows)) // 3,
+    )
+    success, report = fit_success(samples, updates=400, seed=0, batch_size=128)
+    assert report["held_out_auc"] > 0.9
+    planner = SuccessPlanner(hop, success)
+    chain = planner.chain(np.array([0, 0, 0.7], np.float32), goal, budget=0.8)
+    assert (chain.reason == "direct") == (helps == "direct")
+    if helps == "detour":
+        assert tuple(np.rint(chain.nodes[0][:2]).astype(int)) == (1, 0)
+    assert chain.sample["b"] == pytest.approx(0.8)
+
+
+def test_budget_planner_on_all_key_states_keeps_the_rule_and_skips_dances(fitted):
+    from worth_reaching.models.region_graph import (
+        Reach,
+        TimeConfig,
+        fit_duration,
+        fit_reach_test,
+        fit_time_value,
+        region_ids,
+    )
+    from worth_reaching.planning.region_graph import BudgetPlanner
+
+    obs, ends, test, _, seqs, graph, value = fitted
+    begins = np.r_[0, ends[:-1] + 1]
+    keys = [np.arange(a, b + 1) for a, b in zip(begins, ends)]
+    nodes = Graph(keys)
+    pairs = Reach(nodes, region_ids(keys, seqs))
+    reach = fit_reach_test(obs, pairs, updates=1500, seed=4, batch_size=512)
+    # Two changes (unlock, then open) are not one step; one change is.
+    assert reach(np.array([[0, 0, 0.2]]), np.array([[1, 1, -0.3]]))[0] < 0.5
+    assert reach(np.array([[0, 0, 0.2]]), np.array([[1, 0, -0.3]]))[0] >= 0.5
+    limit = 60
+    duration = fit_duration(obs, pairs, limit, updates=800, seed=5, batch_size=512)
+    i, j = pairs.near(2000, np.random.default_rng(0))
+    taken = nodes.rows[j] - nodes.rows[i]
+    learned = duration(obs[nodes.rows[i]], obs[nodes.rows[j]]) * limit
+    assert np.median(learned) <= np.median(taken) + 0.5
+    config = TimeConfig(
+        width=64, depth=2, updates=2500, batch_size=256, target_rate=0.02, candidates=16
+    )
+    time, _ = fit_time_value(
+        obs, obs, nodes, _success, config, reach, duration, limit, seed=6
+    )
+    planner = BudgetPlanner(reach, duration, time, obs[nodes.rows], limit, value)
+    chain = planner.chain(
+        np.array([0, 0, 1.2], np.float32), np.array([0, 1, -0.4], np.float32)
+    )
+    facts = [tuple(np.rint(n[:2]).astype(int)) for n in chain.nodes]
+    changes = [f for k, f in enumerate(facts) if k == 0 or f != facts[k - 1]]
+    assert changes == [(1, 0), (1, 1)]
+    assert len(chain.durations) == len(chain.nodes)
+
+
+def test_observed_planner_uses_only_demonstrated_transitions(fitted):
+    from worth_reaching.models.region_graph import observed_edges
+    from worth_reaching.planning.region_graph import ObservedPlanner
+
+    obs, ends, test, _, _, _, value = fitted
+    begins = np.r_[0, ends[:-1] + 1]
+    nodes = Graph([np.arange(a, b + 1) for a, b in zip(begins, ends)])
+    mates = region_mates(
+        obs, ends, _success, nodes.rows, seed=0, samples=400, workers=1
+    )
+    source, target, cost = observed_edges(nodes, mates, ends)
+    facts = np.rint(obs[nodes.rows, :2])
+    assert (np.abs(facts[target] - facts[source]).sum(1) <= 1).all()
+    assert (cost >= 1).all()
+    planner = ObservedPlanner(test, obs[nodes.rows], source, target, cost, 60, value)
+    chain = planner.chain(
+        np.array([0, 0, 1.2], np.float32), np.array([0, 1, -0.4], np.float32)
+    )
+    seen = [tuple(np.rint(n[:2]).astype(int)) for n in chain.nodes]
+    changes = [f for k, f in enumerate(seen) if k == 0 or f != seen[k - 1]]
+    assert changes[:2] == [(1, 0), (1, 1)]
+    assert len(chain.durations) == len(chain.nodes)

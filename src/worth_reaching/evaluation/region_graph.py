@@ -25,19 +25,36 @@ from worth_reaching.models.realization import tracker_from_weights
 from worth_reaching.models.region_graph import (
     Graph,
     HopConfig,
-    fit_edge_test,
+    Reach,
+    TimeConfig,
+    fit_duration,
     fit_hop_value,
+    fit_reach_test,
     fit_region_test,
+    fit_time_value,
     load,
+    load_observed,
+    load_time,
+    observed_edges,
+    region_ids,
     region_mates,
     region_sequences,
     save,
+    save_observed,
+    save_time,
 )
-from worth_reaching.models.route_executor import RouteExecutor
+from worth_reaching.models.route_executor import POINTS, RouteExecutor
 from worth_reaching.models.training import load_weights, stream_seed
-from worth_reaching.planning.region_graph import RegionGraphPlanner, RegionPolicy
+from worth_reaching.planning.region_graph import (
+    BudgetPlanner,
+    ObservedPlanner,
+    RegionGraphPlanner,
+    RegionPolicy,
+)
 
-ARMS = ("direct", "graph")
+ARMS = ("direct", "graph", "time")
+"""`time-soft` (reach probability instead of its 0.5 threshold) and `observed` (only
+demonstrated transitions) are available by name."""
 
 
 def _encode_split(encoder, data, episodes):
@@ -79,27 +96,42 @@ def train(adapter, source, out, *, episodes, region_updates, hop, seed, device):
     test_cpu = test.to("cpu")
 
     def sequences_of(latents, e):
-        counts = []
+        """Merged region sequences and all settled key states, per demonstration."""
+        begins = np.r_[0, e[:-1] + 1]
+        keys = [
+            a + np.unique([0, *same.settled(latents[a : b + 1])]).astype(np.int64)
+            for a, b in zip(begins, e)
+        ]
+        merged = region_sequences(
+            latents, e, [k - a for a, k in zip(begins, keys)], test_cpu
+        )
+        return merged, keys, [len(k) for k in keys]
 
-        def settled(x):
-            points = same.settled(x)
-            counts.append(len(np.unique([0, *points])))
-            return points
-
-        return region_sequences(latents, e, settled, test_cpu), counts
-
-    seqs, counts = sequences_of(z, ends)
-    seqs_v, counts_v = sequences_of(zv, endsv)
+    seqs, keys, counts = sequences_of(z, ends)
+    seqs_v, keys_v, counts_v = sequences_of(zv, endsv)
     graph, graph_v = Graph(seqs), Graph(seqs_v)
+    nodes, nodes_v = Graph(keys), Graph(keys_v)
+    reach_pairs = Reach(nodes, region_ids(keys, seqs))
+    reach_pairs_v = Reach(nodes_v, region_ids(keys_v, seqs_v))
     test.to(device)
     mates = region_mates(obs, ends, adapter.success, graph.rows, seed=seed + 1)
-    edge = fit_edge_test(
+    node_mates = region_mates(obs, ends, adapter.success, nodes.rows, seed=seed + 2)
+    reach = fit_reach_test(
         z,
-        graph,
+        reach_pairs,
         updates=region_updates,
         seed=stream_seed(seed, 4),
         device=device,
-        mates=mates,
+        mates=node_mates,
+    )
+    duration = fit_duration(
+        z,
+        reach_pairs,
+        adapter.action_limit,
+        updates=region_updates,
+        seed=stream_seed(seed, 5),
+        device=device,
+        mates=node_mates,
     )
     value, fit = fit_hop_value(
         z,
@@ -107,15 +139,49 @@ def train(adapter, source, out, *, episodes, region_updates, hop, seed, device):
         graph,
         adapter.success,
         hop,
-        edge,
+        reach,
         seed=stream_seed(seed, 2),
         device=device,
         validation=(zv, obsv, graph_v),
         mates=mates,
     )
+    time, time_fit = fit_time_value(
+        z,
+        obs,
+        nodes,
+        adapter.success,
+        TimeConfig(updates=hop.updates),
+        reach,
+        duration,
+        adapter.action_limit,
+        seed=stream_seed(seed, 6),
+        device=device,
+        validation=(zv, obsv, nodes_v),
+        mates=node_mates,
+    )
     pool = z[graph.rows]
-    save(out / "region-graph.pt", test.to("cpu"), edge.to("cpu"), value.to("cpu"), pool)
+    save(
+        out / "region-graph.pt", test.to("cpu"), reach.to("cpu"), value.to("cpu"), pool
+    )
+    save_time(
+        out / "time-graph.pt",
+        reach.to("cpu"),
+        duration.to("cpu"),
+        time.to("cpu"),
+        z[nodes.rows],
+        adapter.action_limit,
+    )
+    save_observed(
+        out / "observed-graph.npz",
+        z[nodes.rows],
+        *observed_edges(nodes, node_mates, ends),
+        adapter.action_limit,
+    )
+    checks = _reach_checks(zv, reach_pairs_v, reach, duration, adapter.action_limit)
     return dict(
+        nodes=dict(count=len(nodes.rows), per_demo=float(len(nodes.rows) / len(keys))),
+        reach=checks,
+        time=time_fit,
         mates=dict(
             anchors_with_mate=float((anchors[1][:, 0] >= 0).mean()),
             nodes_with_mate=float((mates[:, 0] >= 0).mean()),
@@ -128,15 +194,85 @@ def train(adapter, source, out, *, episodes, region_updates, hop, seed, device):
     )
 
 
+def build_observed(adapter, source, run: Path, *, episodes: int, seed: int) -> None:
+    """The observed graph of a run trained before it was saved: the same key states and
+    region-mates, recomputed (training data only)."""
+    _, _, encoder, same = _assets(source, adapter)
+    data = adapter.demonstrations("train")
+    z, obs, ends = _encode_split(encoder, data, episodes)
+    begins = np.r_[0, ends[:-1] + 1]
+    keys = [
+        a + np.unique([0, *same.settled(z[a : b + 1])]).astype(np.int64)
+        for a, b in zip(begins, ends)
+    ]
+    nodes = Graph(keys)
+    mates = region_mates(obs, ends, adapter.success, nodes.rows, seed=seed + 2)
+    save_observed(
+        run / "observed-graph.npz",
+        z[nodes.rows],
+        *observed_edges(nodes, mates, ends),
+        adapter.action_limit,
+    )
+
+
+def _reach_checks(z, pairs: Reach, reach, duration, limit) -> dict:
+    """Held-out demonstrations: the reach test on nodes at most one change ahead, two
+    or more changes ahead and random; the learned duration against the actions the
+    demonstration took (its lower quantiles are what the duration should track)."""
+    rng = np.random.default_rng(31)
+    rows = pairs.graph.rows
+    near_i, near_j = pairs.near(4000, rng)
+    far_i, far_j = pairs.far(4000, rng)
+    ri, rj = rng.integers(0, len(rows), (2, 4000))
+    p = {
+        name: float(np.mean(reach(z[rows[i]], z[rows[j]]) >= 0.5))
+        for name, (i, j) in dict(
+            near=(near_i, near_j), far=(far_i, far_j), random=(ri, rj)
+        ).items()
+    }
+    taken = (rows[near_j] - rows[near_i]).astype(float)
+    learned = duration(z[rows[near_i]], z[rows[near_j]]) * limit
+    return dict(
+        accepted=p,
+        demonstrated_actions=np.quantile(taken, [0.1, 0.5, 0.9]).round(1).tolist(),
+        learned_actions=np.quantile(learned, [0.1, 0.5, 0.9]).round(1).tolist(),
+        share_learned_below_demonstrated=float(np.mean(learned <= taken)),
+    )
+
+
 def _policy(assets, task, start, arm, seed):
-    encoder, same, executor, tracker, test, edge, value, pool = assets
+    encoder, same, executor, tracker, test, edge, value, pool = assets[:8]
+    extras = assets[8]
 
     def encode(x):
         return encoder.encode_observations(np.asarray(x, np.float32)[None])[0]
 
-    planner = RegionGraphPlanner(edge, value, pool, test) if arm == "graph" else None
+    planner = None
+    if arm == "graph":
+        planner = RegionGraphPlanner(edge, value, pool, test)
+    elif arm in ("time", "time-soft"):
+        reach, duration, time, nodes, _ = extras["time"]
+        planner = BudgetPlanner(
+            reach,
+            duration,
+            time,
+            nodes,
+            extras["limit"],
+            value,
+            soft=arm == "time-soft",
+        )
+    elif arm == "observed":
+        planner = ObservedPlanner(test, *extras["observed"][:4], extras["limit"], value)
     return RegionPolicy(
-        planner, encode, test, same, executor, tracker, stream_seed(seed, task, start)
+        planner,
+        encode,
+        test,
+        same,
+        executor,
+        tracker,
+        stream_seed(seed, task, start),
+        limit=extras.get("limit", 1),
+        window=POINTS,
     )
 
 
@@ -148,7 +284,14 @@ def _load_assets(adapter, source, model):
         load_weights(Path(base["realizer"]["run"]) / TRACKER)
     )
     test, edge, value, pool = load(model)
-    return encoder, same, executor, tracker, test, edge, value, pool
+    extras: dict = {}
+    if (model.parent / "time-graph.pt").exists():
+        extras["time"] = load_time(model.parent / "time-graph.pt")
+        extras["limit"] = extras["time"][4]
+    if (model.parent / "observed-graph.npz").exists():
+        extras["observed"] = load_observed(model.parent / "observed-graph.npz")
+        extras["limit"] = extras["observed"][4]
+    return (encoder, same, executor, tracker, test, edge, value, pool, extras)
 
 
 def _rollouts(adapter, source, model, jobs, seed):
@@ -181,31 +324,49 @@ def _rollouts(adapter, source, model, jobs, seed):
 
 
 def first_decisions(adapter, source, model, starts) -> dict:
-    """The first chain at each development start, without acting."""
-    encoder, *_, test, edge, value, pool = _load_assets(adapter, source, model)
-    planner = RegionGraphPlanner(edge, value, pool, test)
+    """The first chain of each planner at each development start, without acting."""
+    assets = _load_assets(adapter, source, model)
+    encoder, (test, edge, value, pool) = assets[0], assets[4:8]
+    planners = dict(graph=RegionGraphPlanner(edge, value, pool, test))
+    extras = assets[8]
+    if "time" in extras:
+        reach, duration, time, nodes, limit = extras["time"]
+        planners["time"] = BudgetPlanner(reach, duration, time, nodes, limit, value)
+    if "observed" in extras:
+        planners["observed"] = ObservedPlanner(
+            test, *extras["observed"][:4], extras["limit"], value
+        )
     env, out = adapter.episodes(), {}
     try:
         for task, start in starts:
             obs, goal = env.reset(task, start)
             z, g = encoder.encode_observations(np.stack([obs, goal]).astype(np.float32))
-            chain = planner.chain(z, g)
-            out.setdefault(str(task), []).append(
-                dict(
-                    seed=start,
-                    hops=[round(h, 2) for h in chain.hops],
-                    reason=chain.reason,
+            for name, planner in planners.items():
+                chain = planner.chain(z, g)
+                out.setdefault(name, {}).setdefault(str(task), []).append(
+                    dict(
+                        seed=start,
+                        values=[round(h, 3) for h in chain.hops],
+                        actions=[round(d) for d in chain.durations],
+                        reason=chain.reason,
+                    )
                 )
-            )
     finally:
         env.close()
     return out
 
 
-def evaluate(adapter, source, model, out, starts, workers, seed) -> dict:
+def evaluate(adapter, source, model, out, starts, workers, seed, arms=None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
+    present = {"time": "time-graph.pt", "observed": "observed-graph.npz"}
+    arms = [
+        a
+        for a in (arms or ARMS)
+        if a in ("direct", "graph")
+        or (model.parent / present[a.removesuffix("-soft")]).exists()
+    ]
     jobs = [
-        (out / f"task-{t}-{s}-{arm}.json", t, s, arm) for t, s in starts for arm in ARMS
+        (out / f"task-{t}-{s}-{arm}.json", t, s, arm) for t, s in starts for arm in arms
     ]
     n = max(1, min(workers, len(jobs)))
     if n == 1:
@@ -224,8 +385,11 @@ def evaluate(adapter, source, model, out, starts, workers, seed) -> dict:
     rows = list(rows.values())
 
     def effects(row):
-        d = {arm: float(row[arm]["success"]) for arm in ARMS}
+        d = {arm: float(row[arm]["success"]) for arm in arms}
         d["graph-direct"] = d["graph"] - d["direct"]
+        for arm in arms[2:]:
+            d[f"{arm}-direct"] = d[arm] - d["direct"]
+            d[f"{arm}-graph"] = d[arm] - d["graph"]
         return d
 
     return dict(
@@ -234,7 +398,11 @@ def evaluate(adapter, source, model, out, starts, workers, seed) -> dict:
             str(t): paired_stats([r for r in rows if r["task"] == t], effects)
             for t in sorted({r["task"] for r in rows})
         },
-        steps={arm: sum(r[arm]["steps"] for r in rows) for arm in ARMS},
+        steps={arm: sum(r[arm]["steps"] for r in rows) for arm in arms},
+        nodes_per_decision={
+            arm: float(np.mean([d["nodes"] for r in rows for d in r[arm]["decisions"]]))
+            for arm in arms
+        },
     )
 
 
@@ -252,6 +420,7 @@ def run(
     tasks: tuple[int, ...],
     workers: int,
     reuse: Path | None = None,
+    arms: tuple[str, ...] | None = None,
 ) -> dict:
     started = monotonic()
     if (
@@ -300,11 +469,15 @@ def run(
         model = out / "region-graph.pt"
     else:
         model = reuse / "region-graph.pt"
+        if (reuse / "time-graph.pt").exists() and not (
+            reuse / "observed-graph.npz"
+        ).exists():
+            build_observed(adapter, source, reuse, episodes=episodes, seed=seed)
     starts = [(t, s + offset) for t, s in adapter.starts("dev", repeats) if t in tasks]
     if starts:
         result["first_decisions"] = first_decisions(adapter, source, model, starts)
         result["development"] = evaluate(
-            adapter, source, model, out / "dev", starts, workers, seed
+            adapter, source, model, out / "dev", starts, workers, seed, arms
         )
     result["seconds"] = monotonic() - started
     write_json(out / "summary.json", result)

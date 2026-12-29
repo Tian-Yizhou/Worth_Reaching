@@ -215,12 +215,14 @@ def region_sequences(
     latents: np.ndarray, ends: np.ndarray, settled, test: RegionTest
 ) -> list[np.ndarray]:
     """Rows of each demonstration's regions, in order: its first row, then each settled
-    key change that the region test tells apart from the last kept node."""
+    key change that the region test tells apart from the last kept node. `settled` gives
+    a demonstration's key changes from its latents, or is a list of them (offsets)."""
     begins = np.r_[0, ends[:-1] + 1]
     out = []
-    for a, b in zip(begins, ends):
+    for d, (a, b) in enumerate(zip(begins, ends)):
         z = latents[a : b + 1]
-        candidates = np.unique([0, *settled(z)])
+        points = settled(z) if callable(settled) else settled[d]
+        candidates = np.unique([0, *points])
         kept = [0]
         for c in candidates[1:]:
             if test(z[kept[-1]][None], z[c][None])[0] < 0.5:
@@ -493,3 +495,390 @@ def load(path: Path, device: str = "cpu"):
     value.load_state_dict(saved["value"])
     pool = np.asarray(saved["pool"], np.float32)
     return test.eval(), edge.eval(), value.eval(), pool
+
+
+# --- Reachability, duration and the budgeted success value over all key states -----
+#
+# Nodes are every settled key state of every demonstration, without merging: a node
+# may differ from the previous one only in the arm's pose, and whether such a node is
+# worth reaching is the value's decision. `region_ids` counts, for each node, the region
+# changes before it in its demonstration (the merged sequence of `region_sequences`).
+#
+# `ReachTest` R(z, n): can the executor go from z to n with at most one region change?
+# For a fixed n, {z : R(z, n)} is n's precondition region, the states from which n can
+# be reached directly. Positives: later nodes of a demonstration at most one change
+# ahead. Negatives: nodes two or more changes ahead in the same demonstration (without
+# them a test learns only "consecutive versus random", and the planner, which looks
+# for the node closest to the goal, picks the rare random pair it wrongly accepts: in
+# Cube Double 20-46% of planned edges moved two cubes), and random nodes.
+#
+# `Duration` D(z, n): the fastest share of the action limit in which demonstrations go
+# from z's region to n, a lower expectile over all of them. Play between changes only
+# lengthens a demonstration, so the fastest instance across demonstrations is close to
+# what the change needs.
+#
+# `TimeValue` V(z, g, b) = E[gamma^T 1(T <= b)]: the success of reaching g within the
+# budget share b, through the best demonstrated way, discounted per action so that a
+# faster way wins among those that fit. Value iteration over the graph: a node in the
+# goal's region succeeds; otherwise the best successor among the demonstration's next
+# node, the goal itself and random nodes, each counted only if R accepts it, costs its
+# duration in budget and discount.
+
+REACH_EXPECTILE = 0.1
+"""The duration's expectile: the fast end of the demonstrations."""
+
+
+def region_ids(nodes: list[np.ndarray], regions: list[np.ndarray]) -> np.ndarray:
+    """For each node (flattened), the region changes before it in its demonstration."""
+    return np.concatenate(
+        [np.searchsorted(r, n, side="right") - 1 for n, r in zip(nodes, regions)]
+    )
+
+
+class Reach:
+    """Pairs of nodes of one demonstration by the region changes between them."""
+
+    def __init__(self, graph: "Graph", ids: np.ndarray):
+        self.graph, self.ids = graph, ids
+        n = len(graph.rows)
+        self.near_end = np.empty(n, np.int64)
+        self.far_start = np.empty(n, np.int64)
+        starts = np.flatnonzero(np.r_[True, graph.last[1:] != graph.last[:-1]])
+        for a in starts:
+            b = graph.last[a] + 1
+            d = ids[a:b]
+            self.near_end[a:b] = a + np.searchsorted(d, d + 1, side="right") - 1
+            self.far_start[a:b] = a + np.searchsorted(d, d + 2, side="left")
+        self.with_near = np.flatnonzero(self.near_end > np.arange(n))
+        self.with_far = np.flatnonzero(self.far_start <= graph.last)
+
+    def near(self, count: int, rng) -> tuple[np.ndarray, np.ndarray]:
+        i = rng.choice(self.with_near, count)
+        j = i + 1 + (rng.random(count) * (self.near_end[i] - i)).astype(np.int64)
+        return i, np.minimum(j, self.near_end[i])
+
+    def far(self, count: int, rng) -> tuple[np.ndarray, np.ndarray]:
+        i = rng.choice(self.with_far, count)
+        span = self.graph.last[i] - self.far_start[i] + 1
+        return i, self.far_start[i] + (rng.random(count) * span).astype(np.int64)
+
+
+class _PairNet(nn.Module):
+    def __init__(self, latent_size: int, width: int = 256):
+        super().__init__()
+        self.latent_size, self.width = latent_size, width
+        self.net = _mlp(3 * latent_size, width, 2)
+        self.register_buffer("mean", torch.zeros(latent_size))
+        self.register_buffer("std", torch.ones(latent_size))
+
+    def logits(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        a, b = (a - self.mean) / self.std, (b - self.mean) / self.std
+        return self.net(torch.cat((a, b, b - a), -1))[..., 0]
+
+    @torch.no_grad()
+    def __call__(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        a, b = np.broadcast_arrays(np.asarray(a), np.asarray(b))
+        device = self.mean.device
+
+        def run(x, y):
+            x = torch.as_tensor(x, dtype=torch.float32, device=device)
+            y = torch.as_tensor(y, dtype=torch.float32, device=device)
+            return torch.sigmoid(self.logits(x, y)).cpu().numpy()
+
+        return _batched(run, a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]))
+
+
+class ReachTest(_PairNet):
+    """P(n can be reached from z with at most one region change)."""
+
+
+class Duration(_PairNet):
+    """The fastest share of the action limit from z to n (sigmoid)."""
+
+
+def _init(model, latents, device):
+    model = model.to(device)
+    model.mean.copy_(torch.as_tensor(latents.mean(0)))
+    model.std.copy_(torch.as_tensor(latents.std(0) + 1e-6))
+    return model
+
+
+def fit_reach_test(
+    latents: np.ndarray,
+    reach: Reach,
+    *,
+    updates: int,
+    seed: int,
+    batch_size: int = 2048,
+    device: str = "cpu",
+    mates: np.ndarray | None = None,
+) -> ReachTest:
+    """Half positives (at most one change ahead), a quarter nodes two or more changes
+    ahead, a quarter random nodes. With `mates`, one end of each pair of a demonstration
+    is often a region-mate from another, so that neither class can be told by what the
+    success test ignores."""
+    torch.manual_seed(seed)
+    model = _init(ReachTest(latents.shape[1]), latents, device)
+    z = torch.as_tensor(latents, dtype=torch.float32, device=device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    rng = np.random.default_rng([seed, 7])
+    rows, half, quarter = reach.graph.rows, batch_size // 2, batch_size // 4
+    label = torch.cat((torch.ones(half), torch.zeros(batch_size - half))).to(device)
+    for _ in range(updates):
+        pi, pj = reach.near(half, rng)
+        fi, fj = reach.far(quarter, rng)
+        ri = rng.integers(0, len(rows), batch_size - half - quarter)
+        rj = rng.integers(0, len(rows), len(ri))
+        i, j = np.r_[pi, fi, ri], np.r_[pj, fj, rj]
+        a, b = rows[i], rows[j]
+        if mates is not None:
+            end = rng.random(len(i)) < 0.5
+            a = np.where(end, a, _swap(a, mates[i], rng, 0.7))
+            b = np.where(end, _swap(b, mates[j], rng, 0.7), b)
+        loss = nn.functional.binary_cross_entropy_with_logits(
+            model.logits(z[a], z[b]), label
+        )
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    return model.eval()
+
+
+def fit_duration(
+    latents: np.ndarray,
+    reach: Reach,
+    limit: int,
+    *,
+    updates: int,
+    seed: int,
+    batch_size: int = 2048,
+    device: str = "cpu",
+    mates: np.ndarray | None = None,
+) -> Duration:
+    """Lower expectile of the actions between a node and a node at most one change
+    ahead, as a share of `limit`; the start is often a region-mate."""
+    torch.manual_seed(seed)
+    model = _init(Duration(latents.shape[1]), latents, device)
+    z = torch.as_tensor(latents, dtype=torch.float32, device=device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    rng = np.random.default_rng([seed, 8])
+    rows = reach.graph.rows
+    for _ in range(updates):
+        i, j = reach.near(batch_size, rng)
+        share = torch.as_tensor(
+            (rows[j] - rows[i]) / limit, dtype=torch.float32, device=device
+        )
+        a = rows[i] if mates is None else _swap(rows[i], mates[i], rng, 0.5)
+        pred = torch.sigmoid(model.logits(z[a], z[rows[j]]))
+        loss = _expectile(share - pred, REACH_EXPECTILE)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    return model.eval()
+
+
+@dataclass(frozen=True, slots=True)
+class TimeConfig:
+    gamma: float = 0.995
+    """Discount per action: among ways that fit the budget, the faster wins."""
+    width: int = 512
+    depth: int = 3
+    updates: int = 30_000
+    batch_size: int = 512
+    candidates: int = 64
+    learning_rate: float = 3e-4
+    target_rate: float = 0.005
+    current_share: float = 0.2
+    future_share: float = 0.5
+    mate_share: float = 0.5
+
+
+class TimeValue(nn.Module):
+    """V(z, g, b) in [0, 1], an ensemble of two; calls take the minimum."""
+
+    def __init__(self, latent_size: int, config: TimeConfig):
+        super().__init__()
+        self.latent_size, self.config = latent_size, config
+        self.nets = nn.ModuleList(
+            _mlp(2 * latent_size + 1, config.width, config.depth) for _ in range(2)
+        )
+        self.register_buffer("mean", torch.zeros(latent_size))
+        self.register_buffer("std", torch.ones(latent_size))
+
+    def logits(self, z, g, b) -> torch.Tensor:
+        x = torch.cat(
+            ((z - self.mean) / self.std, (g - self.mean) / self.std, b[:, None]), -1
+        )
+        return torch.stack([net(x)[:, 0] for net in self.nets])
+
+    @torch.no_grad()
+    def __call__(self, z, g, b) -> np.ndarray:
+        z, g = (np.array(x) for x in np.broadcast_arrays(np.asarray(z), np.asarray(g)))
+        b = np.array(np.broadcast_to(np.asarray(b, np.float32), z.shape[:1]))
+        device = self.mean.device
+
+        def run(x, y, c):
+            x, y, c = (
+                torch.as_tensor(v, dtype=torch.float32, device=device)
+                for v in (x, y, c)
+            )
+            return torch.sigmoid(self.logits(x, y, c)).min(0).values.cpu().numpy()
+
+        return _batched(run, z, g, b)
+
+
+def fit_time_value(
+    latents: np.ndarray,
+    observations: np.ndarray,
+    graph: Graph,
+    success,
+    config: TimeConfig,
+    reach: ReachTest,
+    duration: Duration,
+    limit: int,
+    *,
+    seed: int,
+    device: str = "cpu",
+    validation: tuple[np.ndarray, np.ndarray, Graph] | None = None,
+    mates: np.ndarray | None = None,
+) -> tuple[TimeValue, dict]:
+    torch.manual_seed(seed)
+    model = _init(TimeValue(latents.shape[1], config), latents, device)
+    target = TimeValue(latents.shape[1], config).to(device)
+    target.load_state_dict(model.state_dict())
+    target.requires_grad_(False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
+    rng = np.random.default_rng([seed, 9])
+    z_all = torch.as_tensor(latents, dtype=torch.float32, device=device)
+    reach, duration = reach.to(device), duration.to(device)
+    k, log_gamma = config.candidates, float(np.log(config.gamma)) * limit
+
+    def batch(g: Graph, obs, z, r, m=None):
+        nodes = r.choice(np.flatnonzero(g.has_next), config.batch_size)
+        goals = g.goals(nodes, config, r)
+        s, n, t = g.rows[nodes], g.rows[nodes + 1], g.rows[goals]
+        if m is not None:
+            t = _swap(t, m[goals], r, config.mate_share)
+        c = g.rows[r.integers(0, len(g.rows), (len(nodes), k))]
+        done = torch.as_tensor(success(obs[s], obs[t]), device=device)
+        budget = torch.as_tensor(
+            r.random(len(nodes)), dtype=torch.float32, device=device
+        )
+        succ = torch.cat((z[n][:, None], z[c]), 1)
+        return z[s], z[t], succ, done, budget
+
+    def loss_of(m, zs, zg, succ, done, budget):
+        b, w = succ.shape[:2]
+        with torch.no_grad():
+            zsw = zs[:, None].expand(-1, w, -1).reshape(b * w, -1)
+            flat = succ.reshape(b * w, -1)
+            ok = torch.sigmoid(reach.logits(zsw, flat)).view(b, w) >= 0.5
+            ok[:, 0] = True
+            d = torch.sigmoid(duration.logits(zsw, flat)).view(b, w)
+            rest = budget[:, None] - d
+            zgw = zg[:, None].expand(-1, w, -1).reshape(b * w, -1)
+            v = torch.sigmoid(target.logits(flat, zgw, rest.clamp(min=0).reshape(-1)))
+            v = v.min(0).values.view(b, w) * torch.exp(log_gamma * d)
+            v = torch.where(ok & (rest >= 0), v, torch.zeros_like(v))
+            dg = torch.sigmoid(duration.logits(zs, zg))
+            near = torch.sigmoid(reach.logits(zs, zg)) >= 0.5
+            vg = torch.where(
+                near & (budget >= dg), torch.exp(log_gamma * dg), torch.zeros_like(dg)
+            )
+            y = torch.maximum(v.max(1).values, vg)
+            y = torch.where(done, torch.ones_like(y), y)
+        logits = m.logits(zs, zg, budget)
+        return sum(
+            nn.functional.binary_cross_entropy_with_logits(row, y) for row in logits
+        )
+
+    history = []
+    for step in range(config.updates):
+        loss = loss_of(model, *batch(graph, observations, z_all, rng, mates))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        with torch.no_grad():
+            for p, q in zip(model.parameters(), target.parameters()):
+                q.data.mul_(1 - config.target_rate).add_(config.target_rate * p.data)
+        if validation is not None and (step + 1) % max(1, config.updates // 10) == 0:
+            zv_np, ov, gv = validation
+            zv = torch.as_tensor(zv_np, dtype=torch.float32, device=device)
+            with torch.no_grad():
+                val = loss_of(
+                    model, *batch(gv, ov, zv, np.random.default_rng([seed, 10]))
+                ).item()
+            history.append(dict(update=step + 1, train=loss.item(), val=val))
+    return model.eval(), dict(history=history)
+
+
+def save_time(
+    path: Path,
+    reach: ReachTest,
+    duration: Duration,
+    value: TimeValue,
+    pool: np.ndarray,
+    limit: int,
+) -> None:
+    torch.save(
+        dict(
+            latent_size=reach.latent_size,
+            reach=reach.state_dict(),
+            duration=duration.state_dict(),
+            value=value.state_dict(),
+            config=asdict(value.config),
+            pool=pool,
+            limit=limit,
+        ),
+        path,
+    )
+
+
+def load_time(path: Path, device: str = "cpu"):
+    """The reach test, duration, budgeted value, node pool and action limit."""
+    saved = torch.load(path, map_location=device, weights_only=False)
+    n = saved["latent_size"]
+    reach, duration = ReachTest(n).to(device), Duration(n).to(device)
+    reach.load_state_dict(saved["reach"])
+    duration.load_state_dict(saved["duration"])
+    value = TimeValue(n, TimeConfig(**saved["config"])).to(device)
+    value.load_state_dict(saved["value"])
+    pool = np.asarray(saved["pool"], np.float32)
+    return reach.eval(), duration.eval(), value.eval(), pool, int(saved["limit"])
+
+
+def observed_edges(
+    nodes: Graph, mates: np.ndarray, ends: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Transitions the demonstrations made between key states: each node's own next key
+    state, and the next key state after each of its region-mates (rows of other
+    demonstrations in its region). Costs are the actions taken. No transition is judged
+    by a model, so no edge can skip a change the data never made in one step."""
+    rows = nodes.rows
+    own = np.flatnonzero(nodes.has_next)
+    after = np.searchsorted(rows, np.maximum(mates, 0), side="right")
+    valid = (mates >= 0) & (after < len(rows))
+    last_row = ends[np.searchsorted(ends, np.maximum(mates, 0))]
+    valid &= rows[np.minimum(after, len(rows) - 1)] <= last_row
+    source = np.broadcast_to(np.arange(len(rows))[:, None], mates.shape)[valid]
+    target = after[valid]
+    return (
+        np.r_[own, source],
+        np.r_[own + 1, target],
+        np.r_[rows[own + 1] - rows[own], rows[target] - mates[valid]],
+    )
+
+
+def save_observed(path: Path, pool, source, target, cost, limit: int) -> None:
+    np.savez(path, pool=pool, source=source, target=target, cost=cost, limit=limit)
+
+
+def load_observed(path: Path):
+    with np.load(path) as d:
+        return (
+            d["pool"].astype(np.float32),
+            d["source"],
+            d["target"],
+            d["cost"],
+            int(d["limit"]),
+        )
