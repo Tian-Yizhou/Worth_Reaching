@@ -726,6 +726,24 @@ class TimeValue(nn.Module):
 
         return _batched(run, z, g, b)
 
+    @torch.no_grad()
+    def bounds(self, z, g, b) -> tuple[np.ndarray, np.ndarray]:
+        """The ensemble's lowest and highest V: how sure the model is of a value."""
+        z, g = (np.array(x) for x in np.broadcast_arrays(np.asarray(z), np.asarray(g)))
+        b = np.array(np.broadcast_to(np.asarray(b, np.float32), z.shape[:1]))
+        device = self.mean.device
+
+        def run(x, y, c):
+            x, y, c = (
+                torch.as_tensor(v, dtype=torch.float32, device=device)
+                for v in (x, y, c)
+            )
+            v = torch.sigmoid(self.logits(x, y, c))
+            return torch.stack((v.min(0).values, v.max(0).values), 1).cpu().numpy()
+
+        out = _batched(run, z, g, b)
+        return out[:, 0], out[:, 1]
+
 
 def fit_time_value(
     latents: np.ndarray,

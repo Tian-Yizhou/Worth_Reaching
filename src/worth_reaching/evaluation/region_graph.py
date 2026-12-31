@@ -1,8 +1,10 @@
 """Learn the region graph from play, then compare its chains with goal-only execution.
 
-Both arms use the same frozen encoder, route executor and tracker. `direct` hands the
-executor the goal alone. `graph` hands it the planned chain of key regions and then the
-goal, and replans on reaching the next node or when that node is two changes away. The
+All arms use the same frozen encoder, route executor and tracker. `direct` hands the
+executor the goal alone. `successor` hands it the chain the successor planner generates
+from all states of play (no segmentation) and then the goal, checking the plan at every
+action (`SuccessorPolicy`). The earlier pool-based arms (`graph`, `time`, `observed`)
+plan over settled key states. The
 success test labels pairs of demonstration states during training only. At evaluation
 the planner sees public observations, the goal and its own learned models.
 """
@@ -26,6 +28,7 @@ from worth_reaching.models.region_graph import (
     Graph,
     HopConfig,
     Reach,
+    RegionTest,
     TimeConfig,
     fit_duration,
     fit_hop_value,
@@ -44,17 +47,40 @@ from worth_reaching.models.region_graph import (
     save_time,
 )
 from worth_reaching.models.route_executor import POINTS, RouteExecutor
+from worth_reaching.models.successor import (
+    POOL,
+    FlowConfig,
+    Mates,
+    Play,
+    TensorEncoder,
+    fit_step_duration,
+    fit_successor_flow,
+    fit_successor_value,
+    later,
+    load_successor,
+    save_successor,
+)
 from worth_reaching.models.training import load_weights, stream_seed
 from worth_reaching.planning.region_graph import (
     BudgetPlanner,
     ObservedPlanner,
     RegionGraphPlanner,
     RegionPolicy,
+    SuccessorPlanner,
+    SuccessorPolicy,
 )
 
-ARMS = ("direct", "graph", "time")
-"""`time-soft` (reach probability instead of its 0.5 threshold) and `observed` (only
-demonstrated transitions) are available by name."""
+ARMS = ("direct", "successor")
+"""Earlier planners, `graph` (hops), `time` and `time-soft` (key states chosen from the
+pool by a reach test with rule-made labels) and `observed` (only demonstrated
+transitions), are available by name where their files exist."""
+FILES = {
+    "graph": "region-graph.pt",
+    "time": "time-graph.pt",
+    "time-soft": "time-graph.pt",
+    "observed": "observed-graph.npz",
+    "successor": "successor-graph.pt",
+}
 
 
 def _encode_split(encoder, data, episodes):
@@ -194,6 +220,119 @@ def train(adapter, source, out, *, episodes, region_updates, hop, seed, device):
     )
 
 
+def train_successor(
+    adapter,
+    source,
+    out,
+    *,
+    episodes,
+    region_updates,
+    flow: FlowConfig,
+    value_updates,
+    seed,
+    device,
+    test_from: Path | None = None,
+):
+    """The region test, the successor flow, the step duration and the budgeted value.
+    With `test_from`, the region test of an earlier run on the same data is reused."""
+    base, sha, encoder, same = _assets(source, adapter)
+    data, val = adapter.demonstrations("train"), adapter.demonstrations("val")
+    if data.fingerprint != base["train_sha256"]:
+        raise ValueError("training archive differs from encoder source")
+    z, obs, ends = _encode_split(encoder, data, episodes)
+    zv, obsv, endsv = _encode_split(encoder, val, min(len(val.ends), episodes))
+    if test_from is not None:
+        test = load(test_from / "region-graph.pt")[0]
+    else:
+        rng = np.random.default_rng([seed, 6])
+        anchor = rng.choice(len(obs), min(len(obs), 20_000), replace=False)
+        anchors = (anchor, region_mates(obs, ends, adapter.success, anchor, seed=seed))
+        test = fit_region_test(
+            z,
+            ends,
+            obs,
+            adapter.success,
+            updates=region_updates,
+            seed=seed,
+            device=device,
+            anchors=anchors,
+        )
+    # Every state is a possible subgoal: play is not segmented. Region-mates are mined
+    # for a random pool of states (computation).
+    play, play_v = Play(ends), Play(endsv)
+    rng = np.random.default_rng([seed, 16])
+    pool = np.sort(rng.choice(play.size, min(play.size, POOL), replace=False))
+    mates = Mates(pool, region_mates(obs, ends, adapter.success, pool, seed=seed + 2))
+    limit = adapter.action_limit
+    started = monotonic()
+    generator, flow_fit = fit_successor_flow(
+        obs,
+        play,
+        flow,
+        limit,
+        seed=stream_seed(seed, 7),
+        device=device,
+        mates=mates,
+        validation=(obsv, play_v),
+    )
+    flow_seconds = monotonic() - started
+    duration = fit_step_duration(
+        z,
+        play,
+        limit,
+        updates=region_updates,
+        seed=stream_seed(seed, 8),
+        device=device,
+        mates=mates,
+    )
+    value, value_fit = fit_successor_value(
+        z,
+        obs,
+        play,
+        adapter.success,
+        TimeConfig(updates=value_updates),
+        generator,
+        duration,
+        adapter.action_limit,
+        encode=TensorEncoder(encoder, device),
+        seed=stream_seed(seed, 9),
+        device=device,
+        mates=mates,
+        validation=(zv, obsv, play_v),
+    )
+    torch.save(
+        dict(latent_size=test.latent_size, test=test.state_dict()),
+        out / "region-test.pt",
+    )
+    save_successor(
+        out / "successor-graph.pt",
+        generator.to("cpu"),
+        duration.to("cpu"),
+        value.to("cpu"),
+        adapter.action_limit,
+    )
+    # Held-out pairs at the training distances: the learned duration should track
+    # the lower quantiles of the actions demonstrations took.
+    check = np.random.default_rng([seed, 17])
+    i = check.choice(play_v.movable, 4000)
+    j = later(play_v, i, limit, check)
+    learned = duration.to("cpu")(zv[i], zv[j]) * limit
+    return dict(
+        states=int(play.size),
+        pool=int(len(pool)),
+        pool_with_mate=float((mates.rows[:, 0] >= 0).mean()),
+        flow=dict(flow_fit, seconds=flow_seconds),
+        duration=dict(
+            demonstrated_actions=np.quantile(j - i, [0.1, 0.5, 0.9]).round(1).tolist(),
+            learned_actions=np.quantile(learned, [0.1, 0.5, 0.9]).round(1).tolist(),
+            share_learned_below_demonstrated=float(np.mean(learned <= j - i)),
+        ),
+        value=value_fit,
+        region_test=str(test_from) if test_from is not None else "fitted",
+        world_models_sha256=sha,
+    )
+
+
 def build_observed(adapter, source, run: Path, *, episodes: int, seed: int) -> None:
     """The observed graph of a run trained before it was saved: the same key states and
     region-mates, recomputed (training data only)."""
@@ -263,6 +402,26 @@ def _policy(assets, task, start, arm, seed):
         )
     elif arm == "observed":
         planner = ObservedPlanner(test, *extras["observed"][:4], extras["limit"], value)
+    elif arm == "successor":
+        flow, duration, time, limit = extras["successor"]
+        planner = SuccessorPlanner(
+            flow,
+            duration,
+            time,
+            test,
+            limit,
+            encoder.encode_observations,
+            seed=stream_seed(seed, task, start, 3),
+        )
+        return SuccessorPolicy(
+            planner,
+            encode,
+            executor,
+            tracker,
+            stream_seed(seed, task, start),
+            limit=limit,
+            window=POINTS,
+        )
     return RegionPolicy(
         planner,
         encode,
@@ -283,8 +442,17 @@ def _load_assets(adapter, source, model):
     tracker = tracker_from_weights(
         load_weights(Path(base["realizer"]["run"]) / TRACKER)
     )
-    test, edge, value, pool = load(model)
     extras: dict = {}
+    if (model.parent / "region-graph.pt").exists():
+        test, edge, value, pool = load(model.parent / "region-graph.pt")
+    else:
+        saved = torch.load(model.parent / "region-test.pt", weights_only=False)
+        test = RegionTest(saved["latent_size"])
+        test.load_state_dict(saved["test"])
+        test, edge, value, pool = test.eval(), None, None, None
+    if (model.parent / "successor-graph.pt").exists():
+        extras["successor"] = load_successor(model.parent / "successor-graph.pt")
+        extras["limit"] = extras["successor"][3]
     if (model.parent / "time-graph.pt").exists():
         extras["time"] = load_time(model.parent / "time-graph.pt")
         extras["limit"] = extras["time"][4]
@@ -323,12 +491,14 @@ def _rollouts(adapter, source, model, jobs, seed):
         env.close()
 
 
-def first_decisions(adapter, source, model, starts) -> dict:
+def first_decisions(adapter, source, model, starts, seed=0) -> dict:
     """The first chain of each planner at each development start, without acting."""
     assets = _load_assets(adapter, source, model)
     encoder, (test, edge, value, pool) = assets[0], assets[4:8]
-    planners = dict(graph=RegionGraphPlanner(edge, value, pool, test))
     extras = assets[8]
+    planners = {}
+    if edge is not None:
+        planners["graph"] = RegionGraphPlanner(edge, value, pool, test)
     if "time" in extras:
         reach, duration, time, nodes, limit = extras["time"]
         planners["time"] = BudgetPlanner(reach, duration, time, nodes, limit, value)
@@ -336,13 +506,29 @@ def first_decisions(adapter, source, model, starts) -> dict:
         planners["observed"] = ObservedPlanner(
             test, *extras["observed"][:4], extras["limit"], value
         )
+    if "successor" in extras:
+        flow, duration, time, limit = extras["successor"]
+        planners["successor"] = SuccessorPlanner(
+            flow,
+            duration,
+            time,
+            test,
+            limit,
+            encoder.encode_observations,
+            seed=stream_seed(seed, 0, 3),
+        )
     env, out = adapter.episodes(), {}
     try:
         for task, start in starts:
             obs, goal = env.reset(task, start)
             z, g = encoder.encode_observations(np.stack([obs, goal]).astype(np.float32))
             for name, planner in planners.items():
-                chain = planner.chain(z, g)
+                if isinstance(planner, SuccessorPlanner):
+                    chain = planner.chain(
+                        obs.astype(np.float32), goal.astype(np.float32)
+                    )
+                else:
+                    chain = planner.chain(z, g)
                 out.setdefault(name, {}).setdefault(str(task), []).append(
                     dict(
                         seed=start,
@@ -358,12 +544,8 @@ def first_decisions(adapter, source, model, starts) -> dict:
 
 def evaluate(adapter, source, model, out, starts, workers, seed, arms=None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
-    present = {"time": "time-graph.pt", "observed": "observed-graph.npz"}
     arms = [
-        a
-        for a in (arms or ARMS)
-        if a in ("direct", "graph")
-        or (model.parent / present[a.removesuffix("-soft")]).exists()
+        a for a in (arms or ARMS) if a == "direct" or (model.parent / FILES[a]).exists()
     ]
     jobs = [
         (out / f"task-{t}-{s}-{arm}.json", t, s, arm) for t, s in starts for arm in arms
@@ -386,10 +568,10 @@ def evaluate(adapter, source, model, out, starts, workers, seed, arms=None) -> d
 
     def effects(row):
         d = {arm: float(row[arm]["success"]) for arm in arms}
-        d["graph-direct"] = d["graph"] - d["direct"]
-        for arm in arms[2:]:
-            d[f"{arm}-direct"] = d[arm] - d["direct"]
-            d[f"{arm}-graph"] = d[arm] - d["graph"]
+        if "direct" in arms:
+            for arm in arms:
+                if arm != "direct":
+                    d[f"{arm}-direct"] = d[arm] - d["direct"]
         return d
 
     return dict(
@@ -421,7 +603,12 @@ def run(
     workers: int,
     reuse: Path | None = None,
     arms: tuple[str, ...] | None = None,
+    flow_updates: int = FlowConfig.updates,
+    test_from: Path | None = None,
+    earlier: bool = False,
 ) -> dict:
+    """Train the successor graph (and with `earlier` the earlier planners' models), or
+    reuse a run's models, then evaluate the arms on development starts."""
     started = monotonic()
     if (
         min(episodes, region_updates, hop_updates, workers) < 1
@@ -436,12 +623,15 @@ def run(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     hop = HopConfig(updates=hop_updates)
     entry = dict(
-        schema="region_graph_v1",
+        schema="region_graph_v2",
         environment=adapter.environment,
         source=str(source),
         episodes=episodes,
         region_updates=region_updates,
         hop=hop.__repr__(),
+        flow=repr(FlowConfig(updates=flow_updates)),
+        test_from=None if test_from is None else str(test_from),
+        earlier=earlier,
         seed=seed,
         repeats=repeats,
         offset=offset,
@@ -456,26 +646,41 @@ def run(
     result: dict = {}
     if reuse is None:
         torch.manual_seed(seed)
-        result["offline"] = train(
+        if earlier:
+            result["earlier"] = train(
+                adapter,
+                source,
+                out,
+                episodes=episodes,
+                region_updates=region_updates,
+                hop=hop,
+                seed=seed,
+                device=device,
+            )
+        result["offline"] = train_successor(
             adapter,
             source,
             out,
             episodes=episodes,
             region_updates=region_updates,
-            hop=hop,
+            flow=FlowConfig(updates=flow_updates),
+            value_updates=hop_updates,
             seed=seed,
             device=device,
+            test_from=test_from,
         )
-        model = out / "region-graph.pt"
+        model = out / "successor-graph.pt"
     else:
-        model = reuse / "region-graph.pt"
+        model = reuse / "successor-graph.pt"
         if (reuse / "time-graph.pt").exists() and not (
             reuse / "observed-graph.npz"
         ).exists():
             build_observed(adapter, source, reuse, episodes=episodes, seed=seed)
     starts = [(t, s + offset) for t, s in adapter.starts("dev", repeats) if t in tasks]
     if starts:
-        result["first_decisions"] = first_decisions(adapter, source, model, starts)
+        result["first_decisions"] = first_decisions(
+            adapter, source, model, starts, seed
+        )
         result["development"] = evaluate(
             adapter, source, model, out / "dev", starts, workers, seed, arms
         )

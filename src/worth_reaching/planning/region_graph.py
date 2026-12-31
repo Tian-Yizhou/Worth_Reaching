@@ -11,9 +11,12 @@ The chain has no length limit: requiring progress ends it. The executor reads as
 of its next points as it can (`RegionPolicy.window`) and the window slides as nodes
 are reached, so no node is dropped.
 
-`BudgetPlanner` (the main planner) chooses, from the nodes the current state can reach
-directly, the one with the highest budgeted success value (`TimeValue`), with no
-progress margin and no length limit: see its docstring.
+`SuccessorPlanner` (the main planner) takes the candidate states the successor flow
+generates from the history, the current state, the chain so far and the goal, and
+chooses by budgeted success value (`models/successor.py`): see its docstring.
+`SuccessorPolicy` executes its chains and checks the plan at every action. Play is not
+segmented: any state can be a node. `BudgetPlanner` and `ObservedPlanner` are earlier
+variants that choose from the pool of demonstrated key states, with `RegionPolicy`.
 
 `SuccessPlanner` chooses among the same direct successors, and the goal alone, by their
 learned contribution to final success under the executor (`models/success_value.py`).
@@ -43,6 +46,8 @@ class Chain:
     """The first choice's inputs to the success value, for trials."""
     durations: list[float] = field(default_factory=list)
     """Learned actions to reach each node from the one before (budgeted planner)."""
+    states: list[np.ndarray] = field(default_factory=list)
+    """The nodes' observations (state-space successor planner)."""
 
 
 @dataclass
@@ -85,7 +90,8 @@ class RegionPolicy:
     and the goal with the route executor. On settling in another region, keep the plan
     unless its next target is now a whole change further than planned (two changes
     away): passing states such as a cube held in the air are not regions of the graph
-    and must not trigger a detour."""
+    and must not trigger a detour. For the earlier pool-based planners; the successor
+    planner uses `SuccessorPolicy`."""
 
     planner: RegionGraphPlanner | None
     encode: object
@@ -161,6 +167,120 @@ class RegionPolicy:
                 self.route[: self.window],
                 stream_seed(self.key, self.step, 2),
             )
+        action = self.follower(obs)
+        self.step += 1
+        return action
+
+
+@dataclass
+class SuccessorPolicy:
+    """Execute the successor planner's chains, checking the plan at every action.
+
+    No event is waited for (no settling, no region change). At each action:
+
+    - A node is passed once the current state is worth at least as much as it,
+      V(z, g, b) >= V(n, g, b), or is less than one action from it
+      (`SuccessorPlanner.attained`): its contribution is realized, whether it was a
+      region change or an arm pose. It leaves the route and the current state joins
+      the history.
+    - Otherwise the plan's worth from here (`plan_worth`: gamma^D V(n, g, b - D) for the
+      next node, V(z, g, b) when the executor pursues the goal) is compared with its
+      worth when the plan was made or its last node passed. If lower, the planner plans
+      again, offered the plan's next node. While the executor approaches the node this
+      worth rises; when the executor is stuck, the budget runs out and it falls. A
+      replan that keeps the next node does not restart the executor: only the route
+      changes (restarting it at every replan kept the arm from moving).
+
+    The history is the start and every passed node's state, as observations: what the
+    flow reads before the current state."""
+
+    planner: "SuccessorPlanner"
+    encode: object
+    executor: object
+    tracker: object
+    key: int
+    limit: int = 1
+    window: int | None = None
+    """How many next points of the chain the executor reads (None: all)."""
+    decisions: list = field(default_factory=list)
+    step: int = 0
+
+    def __post_init__(self):
+        self.goal = self.goal_state = None
+        self.nodes: list[np.ndarray] = []
+        self.states: list[np.ndarray] = []
+        self.history: list[np.ndarray] = []
+        self.worth = 0.0
+        self.passed = 0
+
+    def _follow(self):
+        self.follower = RouteFollower(
+            self.executor,
+            self.tracker,
+            (*self.nodes, self.goal)[: self.window],
+            stream_seed(self.key, self.step, 2),
+        )
+
+    def _worth(self, z, budget):
+        next_node = self.nodes[0] if self.nodes else None
+        return self.planner.plan_worth(z, self.goal, budget, next_node)
+
+    def __call__(self, obs: np.ndarray, goal: np.ndarray) -> np.ndarray:
+        if self.goal is None:
+            self.goal_state = np.asarray(goal, np.float32)
+            self.goal = self.encode(self.goal_state)
+        x = np.asarray(obs, np.float32)
+        z = self.encode(x)
+        budget = max(0.0, 1 - self.step / self.limit)
+        trigger = "start" if self.step == 0 else None
+        if trigger is None:
+            passed = 0
+            while self.nodes and self.planner.attained(
+                z, self.goal, budget, self.nodes[0]
+            ):
+                self.nodes.pop(0)
+                self.states.pop(0)
+                passed += 1
+            if passed:
+                self.passed += passed
+                self.history.append(x)
+                self.worth = self._worth(z, budget)
+                self._follow()
+            elif self._worth(z, budget) < self.worth:
+                trigger = "worse"
+        if trigger:
+            keep = None
+            if trigger == "worse" and self.nodes:
+                keep = (self.nodes[0], self.states[0])
+            chain = self.planner.chain(
+                x, self.goal_state, budget, history=self.history, keep=keep
+            )
+            if trigger == "start":
+                self.history.append(x)
+            same = bool(
+                keep is not None
+                and chain.nodes
+                and np.array_equal(chain.nodes[0], keep[0])
+            )
+            self.nodes, self.states = list(chain.nodes), list(chain.states)
+            self.worth = self._worth(z, budget)
+            self.decisions.append(
+                dict(
+                    step=self.step,
+                    trigger=trigger,
+                    hops=[round(h, 2) for h in chain.hops],
+                    reason=chain.reason,
+                    nodes=len(chain.nodes),
+                    actions=[round(d) for d in chain.durations],
+                    passed=self.passed,
+                )
+            )
+            if same:
+                # The next target is unchanged: the executor keeps its keyframes and
+                # reads the new route when it next plans them.
+                self.follower.route = list((*self.nodes, self.goal)[: self.window])
+            else:
+                self._follow()
         action = self.follower(obs)
         self.step += 1
         return action
@@ -402,3 +522,158 @@ class ObservedPlanner:
         if not path:
             reason = "direct"
         return Chain([self.pool[n] for n in path], [total], reason, durations=steps)
+
+
+@dataclass
+class SuccessorPlanner:
+    """Plan from the regions the current state can move to, conditioned on the history,
+    the current state, the chain planned so far and the goal.
+
+    The latent decides what, the state space how. The successor flow generates
+    `samples` candidate states as observations, from the observations of the subgoals
+    so far (the history, then the planned chain) and the goal's: the out-edges of the
+    current state, never a scan of all states and never a rule on how many changes
+    make a step or which states are key. `encode` maps them to the abstract latent, where each is worth
+    gamma^D V(n, g, b - D), zero past the budget. The goal itself is an option when the
+    flow finds it a plausible next key state (its density is at least that of the least
+    likely sample). A successor is an option only if its own value exceeds the current
+    node's (progress, no margin). A node is added only if going through it is worth
+    more than not: among the options the value cannot tell from the best (the
+    ensemble's highest worth reaches the best's lowest), one that ends the chain (the
+    goal, or a successor in the goal's region by the region test) is taken, else the
+    farthest. Equal ways do not become separate subgoals. The chain also ends when no
+    successor makes progress. No length limit: each node raises the value and spends
+    at least one action of the budget. `keep`, the next node of the plan being followed (latent, observation), is
+    offered with the samples, so a replan keeps it unless a successor is worth more."""
+
+    flow: object
+    duration: object
+    time: object
+    test: object
+    limit: int
+    encode: object
+    """Observations (N, size) to abstract latents (N, latent), numpy."""
+    samples: int = 64
+    seed: int = 0
+
+    def __post_init__(self):
+        import torch
+
+        self._torch = torch
+        self.generator = torch.Generator().manual_seed(int(self.seed) % 2**63)
+
+    def _successors(
+        self, context: list[np.ndarray], goal: np.ndarray
+    ) -> tuple[np.ndarray, bool]:
+        """Generated candidate observations, and whether the goal itself is a plausible
+        candidate: its density under the flow is at least that of the least likely of
+        the samples drawn."""
+        torch = self._torch
+        h = self.flow.history
+        rows = context[-h:]
+        present = np.r_[np.zeros(h - len(rows)), np.ones(len(rows))].astype(np.float32)
+        rows = [rows[0]] * (h - len(rows)) + list(rows)
+        goal_t = torch.as_tensor(goal[None], dtype=torch.float32)
+        args = (
+            torch.as_tensor(np.stack(rows)[None], dtype=torch.float32),
+            torch.as_tensor(present[None]),
+            goal_t,
+        )
+        out = self.flow.sample(*args, self.samples, generator=self.generator)[0]
+        density = self.flow.log_density(*args, torch.cat((goal_t, out)))
+        return out.numpy(), bool(density[0] >= density[1:].min())
+
+    def plan_worth(self, z, g, budget: float, next_node) -> float:
+        """The worth of following the plan from z: gamma^D V(n, g, b - D) for its next
+        node n, or V(z, g, b) when the executor pursues the goal (latents)."""
+        if next_node is None:
+            return float(self.time(z[None], g[None], np.array([budget]))[0])
+        d = max(float(self.duration(z[None], next_node[None])[0]) * self.limit, 1.0)
+        rest = budget - d / self.limit
+        if rest < 0:
+            return 0.0
+        v = float(self.time(next_node[None], g[None], np.array([rest]))[0])
+        return self.time.config.gamma**d * v
+
+    def attained(self, z, g, budget: float, node) -> bool:
+        """Whether the node is passed (latents): the current state is worth at least as
+        much as it, V(z, g, b) >= V(n, g, b), so its contribution is realized; or it is
+        less than one action away, the unit of time."""
+        if float(self.duration(z[None], node[None])[0]) * self.limit < 1:
+            return True
+        v = self.time(np.stack((z, node)), g[None], np.full(2, budget))
+        return bool(v[0] >= v[1])
+
+    def chain(
+        self,
+        x: np.ndarray,
+        goal: np.ndarray,
+        budget: float = 1.0,
+        history: list[np.ndarray] = (),
+        keep: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> Chain:
+        """`x`, `goal` and `history` are observations; the chain's nodes are latents
+        and `Chain.states` their observations."""
+        gamma = self.time.config.gamma
+        z, g = self.encode(np.stack((x, goal)).astype(np.float32))
+        context = [*history, x]
+        nodes, states, worths, durations, current = [], [], [], [], z
+        start = here = float(self.time(z[None], g[None], np.array([budget]))[0])
+        reason = "no progress"
+        while True:
+            generated, direct = self._successors(context, goal)
+            observed = [goal[None]]
+            if keep is not None and not nodes:
+                observed.append(keep[1][None])
+            observed.append(generated)
+            observed = np.concatenate(observed).astype(np.float32)
+            # The goal (first) is an option when the flow finds it a plausible next
+            # key state; the plan's kept node (second, on a replan) needs no new latent.
+            options = self.encode(observed)
+            options[0] = g
+            if keep is not None and not nodes:
+                options[1] = keep[0]
+            # Every step costs at least one action, so the chain ends within the budget.
+            d = np.maximum(self.duration(current[None], options) * self.limit, 1.0)
+            rest = budget - d / self.limit
+            low, high = self.time.bounds(options, g[None], np.clip(rest, 0, None))
+            v = low
+            fits = rest >= 0
+            worth = np.where(fits, gamma**d * low, 0.0)
+            hope = np.where(fits, gamma**d * high, 0.0)
+            # Progress: a node's own value must exceed the current one (no margin).
+            stalls = np.r_[False, low[1:] <= here]
+            ends = self.test(options, g[None]) >= 0.5
+            ends[0] = direct
+            if not direct:
+                stalls[0] = True
+            worth[stalls], hope[stalls] = 0.0, 0.0
+            best = int(np.argmax(worth))
+            if worth[best] <= 0:
+                break
+            # A node is added only if going through it is worth more than not: an
+            # option the value cannot tell from the best (its highest ensemble worth
+            # reaches the best's lowest) that ends the chain, or else goes farthest,
+            # is taken instead. Equal ways do not become separate subgoals.
+            close = hope >= worth[best]
+            if (close & ends).any():
+                best = int(np.argmax(np.where(close & ends, worth, -1.0)))
+                reason = "goal"
+                break
+            best = int(np.argmax(np.where(close, d, -np.inf)))
+            here, current = float(v[best]), options[best]
+            budget -= d[best] / self.limit
+            nodes.append(current)
+            states.append(observed[best])
+            context.append(observed[best])
+            worths.append(float(worth[best]))
+            durations.append(float(d[best]))
+        # How the chain ended: at the goal's region, or with no successor making
+        # progress (then the executor pursues the goal after the last node).
+        if reason == "goal":
+            reason = "chain" if nodes else "direct"
+        elif nodes:
+            reason = "chain, no progress"
+        chain = Chain(nodes, [start, *worths], reason, durations=durations)
+        chain.states = states
+        return chain

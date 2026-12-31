@@ -300,6 +300,9 @@ def _region_graph(args: argparse.Namespace) -> dict:
         workers=args.eval_workers,
         reuse=args.reuse,
         arms=tuple(args.arm) if args.arm else None,
+        flow_updates=args.flow_updates,
+        test_from=args.test_from,
+        earlier=args.earlier,
     )
 
 
@@ -712,7 +715,7 @@ def main() -> None:
     trajectory.set_defaults(run=_trajectory, extra="ogbench")
     region = commands.add_parser(
         "region-graph",
-        help="Learn key regions and their direct successions from play; plan chains on that graph",
+        help="Learn key states' successors and their value to a goal from play; plan chains on that graph",
     )
     region.add_argument(
         "--source", type=Path, required=True, help="Frozen offline/ and route/ runs"
@@ -728,13 +731,31 @@ def main() -> None:
     region.add_argument(
         "--arm",
         action="append",
-        choices=("direct", "graph", "time", "time-soft", "observed"),
-        help="Arms to evaluate (default: direct, graph, time)",
+        choices=(
+            "direct",
+            "successor",
+            "graph",
+            "time",
+            "time-soft",
+            "observed",
+        ),
+        help="Arms to evaluate (default: direct, successor)",
+    )
+    region.add_argument(
+        "--test-from",
+        type=Path,
+        help="Reuse the region test of an earlier run on the same data",
+    )
+    region.add_argument(
+        "--earlier",
+        action="store_true",
+        help="Also train the earlier planners' models (graph, time, observed)",
     )
     for name, default in [
         ("episodes", 1000),
         ("region-updates", 20000),
         ("hop-updates", 50000),
+        ("flow-updates", 16000),
         ("eval-repeats", 0),
         ("eval-offset", 0),
         ("eval-workers", 8),
